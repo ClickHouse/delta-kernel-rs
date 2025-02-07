@@ -1,5 +1,7 @@
 use std::os::raw::c_void;
 
+use crate::scan::{CStringMap, SharedSchema};
+use crate::{handle::Handle, kernel_string_slice, KernelStringSlice, SharedSnapshot};
 use delta_kernel::schema::{ArrayType, DataType, MapType, PrimitiveType, StructType};
 
 use crate::delta_types::FfiNullableStringMap;
@@ -291,6 +293,23 @@ pub struct EngineSchemaVisitor {
         child_list_id: usize,
         annotation: FfiNullableStringMap,
     ),
+}
+
+/// Visit the given `schema` using the provided `visitor`. See the documentation of
+/// [`EngineSchemaVisitor`] for a description of how this visitor works.
+///
+/// This method returns the id of the list allocated to hold the top level schema columns.
+///
+/// # Safety
+///
+/// Caller is responsible for passing a valid schema handle and schema visitor.
+#[no_mangle]
+pub unsafe extern "C" fn visit_snapshot_schema(
+    snapshot: Handle<SharedSnapshot>,
+    visitor: &mut EngineSchemaVisitor,
+) -> usize {
+    let snapshot = unsafe { snapshot.as_ref() };
+    visit_schema_impl(snapshot.schema(), visitor)
 }
 
 /// Visit the given `schema` using the provided `visitor`. See the documentation of
