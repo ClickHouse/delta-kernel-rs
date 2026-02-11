@@ -140,6 +140,10 @@ pub struct ScanFile {
 
 pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 
+/// Like [`ScanCallback`], but returns `false` to stop the visit of the remaining files of the
+/// batch.
+pub type StoppableScanCallback<T> = fn(context: &mut T, scan_file: ScanFile) -> bool;
+
 /// Request that the kernel call a callback on each valid file that needs to be read for the
 /// scan.
 ///
@@ -166,6 +170,26 @@ pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
 /// ```
 impl ScanMetadata {
     pub fn visit_scan_files<T>(&self, context: T, callback: ScanCallback<T>) -> KernelResult<T> {
+        self.visit_scan_files_with(context, |context, scan_file| {
+            callback(context, scan_file);
+            true
+        })
+    }
+
+    /// Like [`ScanMetadata::visit_scan_files`], but the callback can stop the visit.
+    pub fn visit_scan_files_until<T>(
+        &self,
+        context: T,
+        callback: StoppableScanCallback<T>,
+    ) -> KernelResult<T> {
+        self.visit_scan_files_with(context, callback)
+    }
+
+    fn visit_scan_files_with<T>(
+        &self,
+        context: T,
+        callback: impl FnMut(&mut T, ScanFile) -> bool,
+    ) -> KernelResult<T> {
         let mut visitor = ScanFileVisitor {
             callback,
             transforms: &self.scan_file_transforms,
@@ -176,12 +200,12 @@ impl ScanMetadata {
     }
 }
 // add some visitor magic for engines
-struct ScanFileVisitor<'a, T> {
-    callback: ScanCallback<T>,
+struct ScanFileVisitor<'a, T, F> {
+    callback: F,
     transforms: &'a [Option<ExpressionRef>],
     context: T,
 }
-impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
+impl<T, F: FnMut(&mut T, ScanFile) -> bool> FilteredRowVisitor for ScanFileVisitor<'_, T, F> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> =
             LazyLock::new(|| SCAN_ROW_SCHEMA.leaves(None));
@@ -230,7 +254,9 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
                     transform: get_transform_for_row(row_index, self.transforms),
                     partition_values,
                 };
-                (self.callback)(&mut self.context, scan_file)
+                if !(self.callback)(&mut self.context, scan_file) {
+                    break;
+                }
             }
         }
         Ok(())
