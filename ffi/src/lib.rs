@@ -935,6 +935,7 @@ pub unsafe extern "C" fn builder_with_option(
         .map(|_| builder.into())
         .into_extern_result(&allocate_fn)
 }
+
 #[cfg(feature = "default-engine-base")]
 fn builder_with_option_impl(
     builder: &mut FfiEngineBuilder,
