@@ -632,6 +632,24 @@ impl<'a> DataSkippingPredicateCreator<'a> {
     fn guard_for_removes(&self, pred: Pred) -> Pred {
         Pred::or(Pred::not(column_pred!("is_add")), pred)
     }
+
+    /// Keeps the file when the min/max stats of `col` are inverted: such stats bound no value.
+    /// FALSE, not NULL, when either stat is missing, so missing stats prune as before.
+    fn guard_for_inverted_stats(
+        &self,
+        col: &ColumnName,
+        data_type: &DataType,
+        cmp: Pred,
+    ) -> Option<Pred> {
+        let min = self.get_min_stat(col, data_type)?;
+        let max = self.get_max_stat(col, data_type)?;
+        let inverted = Pred::and_from([
+            Pred::is_not_null(min.clone()),
+            Pred::is_not_null(max.clone()),
+            Pred::lt(max, min),
+        ]);
+        Some(Pred::or(cmp, inverted))
+    }
 }
 
 impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
@@ -646,6 +664,21 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
         self.data_skipping_columns.max_stat(col, data_type)
     }
 
+    fn partial_cmp_min_stat(
+        &self,
+        col: &ColumnName,
+        val: &Scalar,
+        ord: Ordering,
+        inverted: bool,
+    ) -> Option<Pred> {
+        let min = self.get_min_stat(col, &val.data_type())?;
+        let cmp = self.eval_partial_cmp(ord, min, val, inverted)?;
+        if self.data_skipping_columns.is_partition_column(col) {
+            return Some(cmp);
+        }
+        self.guard_for_inverted_stats(col, &val.data_type(), cmp)
+    }
+
     fn partial_cmp_max_stat(
         &self,
         col: &ColumnName,
@@ -657,7 +690,11 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
         let adjusted = self
             .data_skipping_columns
             .max_stat_comparison_value(col, val);
-        self.eval_partial_cmp(ord, max, &adjusted, inverted)
+        let cmp = self.eval_partial_cmp(ord, max, &adjusted, inverted)?;
+        if self.data_skipping_columns.is_partition_column(col) {
+            return Some(cmp);
+        }
+        self.guard_for_inverted_stats(col, &val.data_type(), cmp)
     }
 
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Expr> {
