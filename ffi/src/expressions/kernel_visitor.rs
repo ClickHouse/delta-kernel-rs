@@ -1233,10 +1233,10 @@ mod tests {
         idx: usize,
     }
 
-    extern "C" fn iter_next_direct(data: NonNull<c_void>) -> *const c_void {
+    extern "C" fn iter_next_direct(data: *mut c_void) -> *const c_void {
         // SAFETY: `data` was set up by `make_iter` to point at a live
         // `IterState`; the iterator is single-threaded and never re-entered.
-        let state = unsafe { &mut *(data.as_ptr() as *mut IterState) };
+        let state = unsafe { &mut *(data as *mut IterState) };
         if state.idx >= state.ids.len() {
             return std::ptr::null();
         }

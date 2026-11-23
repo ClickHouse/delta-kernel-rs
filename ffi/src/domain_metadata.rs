@@ -43,7 +43,9 @@ fn get_domain_metadata_impl(
 ) -> KernelResult<NullableCvoid> {
     Ok(snapshot
         .get_domain_metadata(&domain?, extern_engine.engine().as_ref())?
-        .and_then(|config| allocate_fn(kernel_string_slice!(config))))
+        .map_or(std::ptr::null_mut(), |config: String| {
+            allocate_fn(kernel_string_slice!(config))
+        }))
 }
 
 /// Get the row-tracking high-water mark for this snapshot.
@@ -202,7 +204,6 @@ fn visit_domain_metadata_impl(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::ptr::NonNull;
     use std::sync::Arc;
 
     use delta_kernel::object_store::memory::InMemory;
@@ -316,11 +317,11 @@ mod tests {
 
         let domain1 = "domain1";
         let res = ok_or_panic(get_domain_metadata_helper(domain1));
-        assert!(res.is_none());
+        assert!(res.is_null());
 
         let domain2 = "domain2";
         let res = ok_or_panic(get_domain_metadata_helper(domain2));
-        assert_eq!(recover_string(res.unwrap()), "domain2_commit1");
+        assert_eq!(recover_string(res), "domain2_commit1");
 
         let domain3 = "delta.domain3";
         let res = get_domain_metadata_helper(domain3);
@@ -338,7 +339,7 @@ mod tests {
             key: KernelStringSlice,
             value: KernelStringSlice,
         ) {
-            let ptr: *mut HashMap<String, String> = state.unwrap().as_ptr().cast();
+            let ptr: *mut HashMap<String, String> = state.cast();
             let collected_metadata = unsafe { &mut *ptr };
             let key: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&key) };
             let value: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&value) };
@@ -350,7 +351,7 @@ mod tests {
             ok_or_panic(visit_domain_metadata(
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
-                Some(NonNull::new_unchecked(visitor_state_ptr).cast()),
+                visitor_state_ptr.cast(),
                 visitor,
             ))
         };
@@ -463,7 +464,7 @@ mod tests {
             precision: u8,
             scale: u8,
         ) {
-            let ptr: *mut Vec<VisitedColumn> = state.unwrap().as_ptr().cast();
+            let ptr: *mut Vec<VisitedColumn> = state.cast();
             let columns = unsafe { &mut *ptr };
             let logical: KernelResult<String> =
                 unsafe { TryFromStringSlice::try_from_slice(&logical_column) };
@@ -482,7 +483,7 @@ mod tests {
             visit_clustering_columns(
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
-                Some(NonNull::new_unchecked(collected_ptr).cast()),
+                collected_ptr.cast(),
                 visitor,
             )
         })
@@ -829,7 +830,7 @@ mod tests {
             visit_clustering_columns(
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
-                None,
+                std::ptr::null_mut(),
                 visitor,
             )
         };

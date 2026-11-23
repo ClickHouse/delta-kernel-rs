@@ -99,7 +99,6 @@ fn visit_top_level_column_defaults_impl(
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::NonNull;
 
     use super::*;
     use crate::ffi_test_utils::{build_update_table_txn, ok_or_panic};
@@ -122,8 +121,6 @@ mod tests {
         raw_sql: KernelStringSlice,
     ) {
         let collected: *mut Vec<VisitedDefault> = engine_context
-            .unwrap()
-            .as_ptr()
             .cast::<Vec<VisitedDefault>>();
         let visited = unsafe {
             VisitedDefault {
@@ -151,7 +148,7 @@ mod tests {
             ok_or_panic(update_table_txn_visit_top_level_column_defaults(
                 txn.shallow_copy(),
                 engine.shallow_copy(),
-                NonNull::new((&mut collected as *mut Vec<VisitedDefault>).cast()),
+                (&mut collected as *mut Vec<VisitedDefault>).cast(),
                 collect_default,
             ))
         };

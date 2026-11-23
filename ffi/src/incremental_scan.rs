@@ -513,7 +513,7 @@ mod tests {
         dv_unique_id: KernelStringSlice,
     ) {
         let keys =
-            engine_context.unwrap().as_ptr() as *const RefCell<Vec<(String, Option<String>)>>;
+            engine_context as *const RefCell<Vec<(String, Option<String>)>>;
         let path = unsafe { String::try_from_slice(&path) }.unwrap();
         let dv = unsafe { String::try_from_slice(&dv_unique_id) }.unwrap();
         let dv = if dv.is_empty() { None } else { Some(dv) };
@@ -524,7 +524,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = std::ptr::NonNull::new(&keys as *const _ as *mut std::ffi::c_void);
+        let ctx = &keys as *const _ as *mut std::ffi::c_void;
         unsafe {
             incremental_scan_summary_visit_live_adds(summary.shallow_copy(), ctx, collect_key)
         };
@@ -535,7 +535,7 @@ mod tests {
         summary: &Handle<SharedIncrementalScanSummary>,
     ) -> Vec<(String, Option<String>)> {
         let keys = RefCell::new(Vec::new());
-        let ctx = std::ptr::NonNull::new(&keys as *const _ as *mut std::ffi::c_void);
+        let ctx = &keys as *const _ as *mut std::ffi::c_void;
         unsafe { incremental_scan_summary_visit_removes(summary.shallow_copy(), ctx, collect_key) };
         keys.into_inner()
     }

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::error::Error as _;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -263,7 +262,7 @@ fn snapshot_hint_export_borrows_inputs_and_calls_visitor_once() {
             ok_or_panic(snapshot_to_snapshot_hint(
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
-                Some(NonNull::from(&mut visits).cast()),
+                std::ptr::from_mut(&mut visits).cast(),
                 count_hint_visits,
             ))
         });
@@ -277,7 +276,7 @@ fn snapshot_hint_export_borrows_inputs_and_calls_visitor_once() {
 }
 
 extern "C" fn count_hint_visits(context: NullableCvoid, _hint: *const FfiSnapshotHint) {
-    let visits = unsafe { &mut *context.unwrap().as_ptr().cast::<usize>() };
+    let visits = unsafe { &mut *context.cast::<usize>() };
     *visits += 1;
 }
 
@@ -332,7 +331,7 @@ fn snapshot_hint_export_rejects_compaction_without_calling_visitor() {
         snapshot_to_snapshot_hint(
             snapshot.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut visits).cast()),
+            std::ptr::from_mut(&mut visits).cast(),
             count_hint_visits,
         )
     };
@@ -356,7 +355,7 @@ struct CopiedHintPaths {
 }
 
 extern "C" fn copy_hint_paths(context: NullableCvoid, hint: *const FfiSnapshotHint) {
-    let state = unsafe { &mut *context.unwrap().as_ptr().cast::<CopiedHintPaths>() };
+    let state = unsafe { &mut *context.cast::<CopiedHintPaths>() };
     let hint = unsafe { &*hint };
     state.visits += 1;
     state.files = unsafe { hint.log_paths.log_paths() }
@@ -397,7 +396,7 @@ fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
         ok_or_panic(snapshot_to_snapshot_hint(
             snapshot.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             copy_hint_paths,
         ))
     });
@@ -529,7 +528,7 @@ struct VisitedHint {
 }
 
 extern "C" fn install_visited_hint(context: NullableCvoid, hint: *const FfiSnapshotHint) {
-    let state = unsafe { &mut *context.unwrap().as_ptr().cast::<VisitedHint>() };
+    let state = unsafe { &mut *context.cast::<VisitedHint>() };
     let hint = unsafe { &*hint };
     state.visits += 1;
     state.watermark = Some(hint.publication_watermark.into());
@@ -552,7 +551,7 @@ fn install_through_visitor(
         ok_or_panic(snapshot_to_snapshot_hint(
             snapshot.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             install_visited_hint,
         ))
     });
@@ -620,7 +619,7 @@ fn publication_watermark_distinguishes_inference_from_explicit_state(
         ok_or_panic(snapshot_to_snapshot_hint(
             snapshot.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             install_visited_hint,
         ))
     });
@@ -686,7 +685,7 @@ fn visited_hint_round_trips_explicit_watermark_and_outlives_source(
         ok_or_panic(snapshot_to_snapshot_hint(
             snapshot.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             install_visited_hint,
         ))
     };
@@ -885,7 +884,7 @@ fn visited_hint_after_publish_preserves_staged_paths_and_advanced_watermark() {
         ok_or_panic(snapshot_to_snapshot_hint(
             published.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             install_visited_hint,
         ))
     });
@@ -991,7 +990,7 @@ fn typed_export_rejects_adaptive_crc_without_visiting_or_consuming_snapshot(
         snapshot_to_snapshot_hint(
             source.shallow_copy(),
             engine.shallow_copy(),
-            Some(NonNull::from(&mut state).cast()),
+            std::ptr::from_mut(&mut state).cast(),
             install_visited_hint,
         )
     };

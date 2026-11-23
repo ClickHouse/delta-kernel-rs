@@ -961,7 +961,7 @@ fn create_variant_data_type(
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
-    use std::ptr::{null, NonNull};
+    use std::ptr::null;
 
     use delta_kernel::schema::{DataType, MetadataValue, PrimitiveType};
     use rstest::rstest;
@@ -1464,10 +1464,10 @@ mod tests {
         kind: CMetadataValueKind,
         value: KernelStringSlice,
     ) {
-        let mut state = context.unwrap().cast::<CMetadataMap>();
+        let state = context.cast::<CMetadataMap>();
         unsafe {
             ok_or_panic(visit_metadata_value(
-                state.as_mut(),
+                &mut *state,
                 key,
                 kind,
                 value,
@@ -1481,7 +1481,7 @@ mod tests {
         unsafe {
             visit_metadata_map(
                 source,
-                Some(NonNull::from(state).cast()),
+                std::ptr::from_mut(state).cast(),
                 copy_metadata_entry,
             );
         }

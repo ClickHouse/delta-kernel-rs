@@ -483,7 +483,6 @@ pub unsafe extern "C" fn free_commit_actions_iter(iter: Handle<SharedCommitActio
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::NonNull;
     use std::sync::Arc;
 
     use delta_kernel::object_store::memory::InMemory;
@@ -551,7 +550,7 @@ mod tests {
         ctx: NullableCvoid,
         commit_action: Handle<SharedCommitAction>,
     ) {
-        let versions = unsafe { &mut *(ctx.unwrap().as_ptr() as *mut Vec<u64>) };
+        let versions = unsafe { &mut *(ctx as *mut Vec<u64>) };
         let version = unsafe { commit_action_version(commit_action.shallow_copy()) };
         let timestamp = unsafe { commit_action_timestamp(commit_action.shallow_copy()) };
         assert_timestamp_is_recent(timestamp);
@@ -562,7 +561,7 @@ mod tests {
     /// Drain a commit-actions iterator, returning the versions yielded in order.
     unsafe fn drain_versions(iter: Handle<SharedCommitActionsIterator>) -> Vec<u64> {
         let mut versions = Vec::<u64>::new();
-        let ctx = Some(unsafe { NonNull::new_unchecked(&mut versions) }.cast());
+        let ctx = std::ptr::from_mut(&mut versions).cast();
         while unsafe {
             ok_or_panic(commit_range_commits_next(
                 iter.shallow_copy(),
@@ -926,7 +925,7 @@ mod tests {
     /// Engine visitor that calculuates `EngineData` batch's row to an accumulator, then free the
     /// batch.
     extern "C" fn count_rows(ctx: NullableCvoid, data: Handle<ExclusiveEngineData>) {
-        let total = unsafe { &mut *(ctx.unwrap().as_ptr() as *mut usize) };
+        let total = unsafe { &mut *(ctx as *mut usize) };
         let mut data = data;
         *total += unsafe { engine_data_length(&mut data) };
         unsafe { free_engine_data(data) }
@@ -935,14 +934,14 @@ mod tests {
     /// Engine visitor that read one commit's action batches via [`commit_action_get_actions`],
     /// accumulating their row count, then free the read-result iterator and the commit action.
     extern "C" fn drain_commit_actions(ctx: NullableCvoid, action: Handle<SharedCommitAction>) {
-        let ctx = unsafe { &mut *(ctx.unwrap().as_ptr() as *mut GetActionsCtx) };
+        let ctx = unsafe { &mut *(ctx as *mut GetActionsCtx) };
         let iter = unsafe {
             ok_or_panic(commit_action_get_actions(
                 action.shallow_copy(),
                 ctx.engine.shallow_copy(),
             ))
         };
-        let rows_ctx = Some(unsafe { NonNull::new_unchecked(&mut ctx.total_rows) }.cast());
+        let rows_ctx = std::ptr::from_mut(&mut ctx.total_rows).cast();
         while unsafe { ok_or_panic(read_result_next(iter.shallow_copy(), rows_ctx, count_rows)) } {}
         unsafe { free_read_result_iter(iter) }
         unsafe { free_commit_action(action) }
@@ -967,7 +966,7 @@ mod tests {
             engine: engine.shallow_copy(),
             total_rows: 0,
         };
-        let ctx_ptr = Some(unsafe { NonNull::new_unchecked(&mut ctx) }.cast());
+        let ctx_ptr = std::ptr::from_mut(&mut ctx).cast();
         while unsafe {
             ok_or_panic(commit_range_commits_next(
                 iter.shallow_copy(),

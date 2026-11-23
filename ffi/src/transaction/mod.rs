@@ -479,8 +479,8 @@ mod tests {
 
             // Ensure the ffi returns the correct table path
             let write_path = unsafe { get_write_path(write_context.shallow_copy(), allocate_str) };
-            assert!(write_path.is_some());
-            let unwrapped_url = recover_string(write_path.unwrap());
+            assert!(!write_path.is_null());
+            let unwrapped_url = recover_string(write_path);
             let parsed_unwrapped_url = Url::parse(&unwrapped_url)?;
             assert_eq!(
                 std::fs::canonicalize(parsed_unwrapped_url.to_file_path().unwrap())?,
@@ -585,7 +585,7 @@ mod tests {
         is_null: bool,
     ) {
         let collected =
-            unsafe { &mut *(engine_context.unwrap().as_ptr() as *mut Vec<(String, String, bool)>) };
+            unsafe { &mut *(engine_context as *mut Vec<(String, String, bool)>) };
         let key = unsafe { String::try_from_slice(&key) }.unwrap();
         let value = unsafe { String::try_from_slice(&value) }.unwrap();
         collected.push((key, value, is_null));
@@ -602,11 +602,11 @@ mod tests {
                     .collect()
             })
             .collect();
-        std::ptr::NonNull::new(Box::into_raw(Box::new(columns)).cast())
+        Box::into_raw(Box::new(columns)).cast()
     }
 
-    fn recover_column_names(ptr: std::ptr::NonNull<c_void>) -> Vec<Vec<String>> {
-        *unsafe { Box::from_raw(ptr.as_ptr().cast()) }
+    fn recover_column_names(ptr: NullableCvoid) -> Vec<Vec<String>> {
+        *unsafe { Box::from_raw(ptr.cast()) }
     }
 
     #[rstest]
@@ -645,8 +645,7 @@ mod tests {
                             allocate_bytes,
                             engine.shallow_copy(),
                         )
-                    })
-                    .unwrap(),
+                    }),
                 );
                 unsafe { write_context::free_write_state(state) };
                 ok_or_panic(unsafe {
@@ -665,8 +664,7 @@ mod tests {
                         state.shallow_copy(),
                         allocate_column_names,
                     )
-                }
-                .unwrap(),
+                },
             );
             assert!(stats.contains(&vec!["number".to_string()]));
 
@@ -811,14 +809,14 @@ mod tests {
             }
             for (value, context) in contexts {
                 let dir = recover_string(
-                    unsafe { get_write_dir(context.shallow_copy(), allocate_str) }.unwrap(),
+                    unsafe { get_write_dir(context.shallow_copy(), allocate_str) },
                 );
                 assert_eq!(dir.ends_with(&format!("part={value}/")), partitioned);
                 let mut collected: Vec<(String, String, bool)> = Vec::new();
                 unsafe {
                     visit_partition_values(
                         context.shallow_copy(),
-                        std::ptr::NonNull::new((&mut collected as *mut Vec<_>).cast()),
+                        (&mut collected as *mut Vec<_>).cast(),
                         collect_partition_value,
                     );
                 }
@@ -920,7 +918,7 @@ mod tests {
 
             // The write directory carries the Hive-style partition prefix.
             let write_dir_str = recover_string(
-                unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) }.unwrap(),
+                unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) },
             );
             let write_dir_url = Url::parse(&write_dir_str)?;
             assert!(
@@ -930,9 +928,7 @@ mod tests {
 
             // The serialized partition values surface the physical name and value.
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = std::ptr::NonNull::new(
-                &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void,
-            );
+            let ctx = &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void;
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -979,8 +975,7 @@ mod tests {
                         allocate_str,
                         engine.shallow_copy(),
                     )
-                })
-                .unwrap(),
+                }),
             );
             assert_eq!(add_path, "part=100/my_file.parquet");
 
@@ -1130,9 +1125,7 @@ mod tests {
             });
 
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = std::ptr::NonNull::new(
-                &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void,
-            );
+            let ctx = &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void;
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -1195,9 +1188,7 @@ mod tests {
             });
 
             let mut collected: Vec<(String, String, bool)> = Vec::new();
-            let ctx = std::ptr::NonNull::new(
-                &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void,
-            );
+            let ctx = &mut collected as *mut Vec<(String, String, bool)> as *mut std::ffi::c_void;
             unsafe {
                 visit_partition_values(write_context.shallow_copy(), ctx, collect_partition_value)
             };
@@ -1707,7 +1698,7 @@ mod tests {
         extern "C" fn test_uc_commit(
             context: NullableCvoid,
             request: CommitRequest,
-        ) -> OptionalValue<Handle<crate::ExclusiveRustString>> {
+        ) -> *mut crate::ExclusiveRustString {
             let context = cast_test_context(context).unwrap();
             context.commit_called = true;
 
@@ -1721,7 +1712,7 @@ mod tests {
                 context.last_staged_filename = Some(file_name);
             }
 
-            OptionalValue::None
+            std::ptr::null_mut()
         }
 
         let schema = schema_ref! {
@@ -3651,7 +3642,7 @@ mod tests {
             )
         });
         let write_dir = recover_string(
-            unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) }.unwrap(),
+            unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) },
         );
         assert!(write_dir.ends_with("date=2024-01-01/"), "{write_dir}");
         unsafe { free_write_context(write_context) };
@@ -4704,7 +4695,7 @@ mod tests {
                 update_table_txn_visit_top_level_column_defaults(
                     txn.shallow_copy(),
                     engine.shallow_copy(),
-                    None,
+                    std::ptr::null_mut(),
                     ignore_default,
                 )
             });

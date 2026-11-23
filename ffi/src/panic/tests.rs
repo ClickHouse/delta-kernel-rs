@@ -5,11 +5,12 @@ use delta_kernel::{KernelError, KernelResult};
 use rstest::rstest;
 
 use super::catch_panic;
-use crate::error::{ExternResult, FFIKernelError, IntoExternResult};
+use crate::error::{AllocateErrorFn, ExternResult, FFIKernelError, IntoExternResult};
 use crate::ffi_test_utils::{
-    TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains as assert_error, ok_or_panic,
-    recover_error,
+    allocate_err, assert_extern_result_error_contains as assert_error, ok_or_panic, recover_error,
 };
+
+const TEST_ERROR_ALLOCATOR: AllocateErrorFn = allocate_err;
 
 struct PanicOnDrop;
 
@@ -35,7 +36,7 @@ fn contains_panics(#[case] panic: fn(), #[case] expected: &str) {
         Ok(())
     });
     assert!(weak.upgrade().is_none());
-    let result = unsafe { result.into_extern_result(&TEST_ERROR_ALLOCATORS) };
+    let result = unsafe { result.into_extern_result(&TEST_ERROR_ALLOCATOR) };
     let ExternResult::Err(error) = result else {
         panic!("expected panic error");
     };
@@ -52,7 +53,7 @@ fn contains_panics(#[case] panic: fn(), #[case] expected: &str) {
 fn preserves_results(#[case] input: KernelResult<usize>) {
     let expected = input.as_ref().copied().map_err(ToString::to_string);
     let result = catch_panic(|| input);
-    let result = unsafe { result.into_extern_result(&TEST_ERROR_ALLOCATORS) };
+    let result = unsafe { result.into_extern_result(&TEST_ERROR_ALLOCATOR) };
     match expected {
         Ok(value) => assert_eq!(ok_or_panic(result), value),
         Err(message) => assert_error(result, FFIKernelError::MissingVersionError, &message),

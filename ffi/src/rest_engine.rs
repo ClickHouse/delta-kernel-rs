@@ -451,7 +451,7 @@ mod tests {
         rest_builder_state_from_ffi(
             &test_c_rest_endpoint_config(),
             None,
-            None,
+            std::ptr::null_mut(),
             test_allocate_error(),
         )
         .unwrap()
@@ -595,7 +595,7 @@ mod tests {
     fn auth_callback_collects_direct_fill_and_ttl() {
         let provider = FfiAuthHeaderProvider {
             callback: fill_auth_direct,
-            context: None,
+            context: std::ptr::null_mut(),
             allocate_error: test_allocate_error(),
         };
         let (headers, ttl) = provider.collect().unwrap();
@@ -705,7 +705,7 @@ mod tests {
         let rest = rest_builder_state_from_ffi(
             &test_c_rest_endpoint_config(),
             Some(fill_auth_direct),
-            None,
+            std::ptr::null_mut(),
             test_allocate_error(),
         )
         .unwrap();
@@ -738,7 +738,7 @@ mod tests {
         let mut config = test_c_rest_endpoint_config();
         config.files_prefix = kernel_string_slice!(prefix);
         config.entry_strip_prefix = kernel_string_slice!(prefix);
-        let rest = rest_builder_state_from_ffi(&config, None, None, test_allocate_error()).unwrap();
+        let rest = rest_builder_state_from_ffi(&config, None, std::ptr::null_mut(), test_allocate_error()).unwrap();
 
         let mut options = HashMap::new();
         options.insert(
