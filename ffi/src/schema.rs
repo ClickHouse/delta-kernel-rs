@@ -51,7 +51,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         child_list_id: usize,
     ),
 
@@ -62,7 +62,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         child_list_id: usize,
     ),
 
@@ -74,7 +74,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         child_list_id: usize,
     ),
 
@@ -84,7 +84,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         precision: u8,
         scale: u8,
     ),
@@ -95,7 +95,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `long` belonging to the list identified by `sibling_list_id`.
@@ -104,7 +104,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit an `integer` belonging to the list identified by `sibling_list_id`.
@@ -113,7 +113,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `short` belonging to the list identified by `sibling_list_id`.
@@ -122,7 +122,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `byte` belonging to the list identified by `sibling_list_id`.
@@ -131,7 +131,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `float` belonging to the list identified by `sibling_list_id`.
@@ -140,7 +140,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `double` belonging to the list identified by `sibling_list_id`.
@@ -149,7 +149,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `boolean` belonging to the list identified by `sibling_list_id`.
@@ -158,7 +158,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit `binary` belonging to the list identified by `sibling_list_id`.
@@ -167,7 +167,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `date` belonging to the list identified by `sibling_list_id`.
@@ -176,7 +176,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `timestamp` belonging to the list identified by `sibling_list_id`.
@@ -185,7 +185,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `timestamp` with no timezone belonging to the list identified by `sibling_list_id`.
@@ -194,7 +194,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit an `interval year to month` belonging to the list identified by `sibling_list_id`.
@@ -203,7 +203,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit an `interval day to second` belonging to the list identified by `sibling_list_id`.
@@ -212,7 +212,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `void` belonging to the list identified by `sibling_list_id`.
@@ -221,7 +221,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `variant` belonging to the list identified by `sibling_list_id`.
@@ -230,7 +230,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
     ),
 
     /// Visit a `geometry` belonging to the list identified by `sibling_list_id`.
@@ -241,7 +241,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         crs: KernelStringSlice,
     ),
 
@@ -255,7 +255,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         crs: KernelStringSlice,
         algorithm: KernelStringSlice,
     ),
@@ -287,7 +287,7 @@ pub struct EngineSchemaVisitor {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         child_list_id: usize,
         annotation: FfiNullableStringMap,
     ),
@@ -376,7 +376,7 @@ fn visit_schema_impl(schema: &StructType, visitor: &mut EngineSchemaVisitor) -> 
         name: &str,
         data_type: &DataType,
         is_nullable: bool,
-        metadata: &CMetadataMap,
+        metadata: *const CMetadataMap,
         visitor: &EngineSchemaVisitor,
         sibling_list_id: usize,
     ) {
@@ -582,7 +582,7 @@ mod tests {
                 sibling_list_id: usize,
                 name: KernelStringSlice,
                 is_nullable: bool,
-                _metadata: &CMetadataMap,
+                _metadata: *const CMetadataMap,
                 child_list_id: usize,
             ) {
                 add_field(
@@ -606,7 +606,7 @@ mod tests {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        _metadata: &CMetadataMap,
+        _metadata: *const CMetadataMap,
         child_list_id: usize,
         annotation: FfiNullableStringMap,
     ) {
@@ -629,7 +629,7 @@ mod tests {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        _metadata: &CMetadataMap,
+        _metadata: *const CMetadataMap,
         _precision: u8,
         _scale: u8,
     ) {
@@ -643,7 +643,7 @@ mod tests {
                 sibling_list_id: usize,
                 name: KernelStringSlice,
                 is_nullable: bool,
-                _metadata: &CMetadataMap,
+                _metadata: *const CMetadataMap,
             ) {
                 add_field(data, sibling_list_id, name, is_nullable, $type_name, None);
             }
@@ -672,7 +672,7 @@ mod tests {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        _metadata: &CMetadataMap,
+        _metadata: *const CMetadataMap,
         crs: KernelStringSlice,
     ) {
         let builder = unsafe { &mut *(data as *mut TestSchemaBuilder) };
@@ -692,7 +692,7 @@ mod tests {
         sibling_list_id: usize,
         name: KernelStringSlice,
         is_nullable: bool,
-        _metadata: &CMetadataMap,
+        _metadata: *const CMetadataMap,
         crs: KernelStringSlice,
         algorithm: KernelStringSlice,
     ) {

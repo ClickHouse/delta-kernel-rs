@@ -835,8 +835,9 @@ mod tests {
     /// Predicate visitor that constructs `id > 25`.
     extern "C" fn visit_id_gt_25(
         _pred_ptr: *mut c_void,
-        state: &mut KernelExpressionVisitorState,
+        state: *mut KernelExpressionVisitorState,
     ) -> usize {
+        let state = unsafe { &mut *state };
         let id = "id";
         let parts = [kernel_string_slice!(id)];
         let col = unsafe {
@@ -930,8 +931,9 @@ mod tests {
     /// Predicate visitor that constructs `nonexistent > 25` over a column not in the schema.
     extern "C" fn visit_nonexistent_gt_25(
         _pred_ptr: *mut c_void,
-        state: &mut KernelExpressionVisitorState,
+        state: *mut KernelExpressionVisitorState,
     ) -> usize {
+        let state = unsafe { &mut *state };
         let missing = "nonexistent";
         let parts = [kernel_string_slice!(missing)];
         let col = unsafe {
