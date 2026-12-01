@@ -3277,7 +3277,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
 dependencies = [
  "async-trait",
- "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -3299,6 +3298,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rand 0.10.0",
  "reqwest 0.13.2",
+ "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",

@@ -65,7 +65,10 @@ z85 = "3.0.6"
 reqwest = { version = "0.13", default-features = false, optional = true }
 # Arrow and Parquet versions require the matching object_store version.
 object_store_13 = { package = "object_store", version = "0.13.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
-object_store_14 = { package = "object_store", version = "0.14.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
+# The `*-base` features with `reqwest` and `ring` keep object_store 0.14 as 0.13 was: the full `aws`, `azure`, `gcp` and
+# `http` features also enable `aws-lc-rs` and `reqwest/rustls`, and ClickHouse signs requests with `ring` and takes the TLS
+# backend from the features of the default engine.
+object_store_14 = { package = "object_store", version = "0.14.2", optional = true, features = ["aws-base", "azure-base", "gcp-base", "http-base", "reqwest", "ring"] }
 
 # arrow 59
 [dependencies.arrow_59]
