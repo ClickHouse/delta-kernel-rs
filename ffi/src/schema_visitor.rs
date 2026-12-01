@@ -64,7 +64,7 @@ pub struct EngineMetadata {
     /// pointer.
     pub metadata: *mut c_void,
     /// Visits metadata values into the provided state and reports whether the visit succeeded.
-    pub visitor: extern "C" fn(metadata: *mut c_void, state: &mut CMetadataMap) -> bool,
+    pub visitor: extern "C" fn(metadata: *mut c_void, state: *mut CMetadataMap) -> bool,
 }
 
 /// Visit a metadata value encoded as UTF-8 text and a [`CMetadataValueKind`].
@@ -1229,7 +1229,8 @@ mod tests {
         }
     }
 
-    extern "C" fn visit_all_metadata(metadata: *mut c_void, state: &mut CMetadataMap) -> bool {
+    extern "C" fn visit_all_metadata(metadata: *mut c_void, state: *mut CMetadataMap) -> bool {
+        let state = unsafe { &mut *state };
         let metadata = unsafe { &mut *metadata.cast::<TestMetadata>() };
         metadata.visited = true;
 
@@ -1248,7 +1249,7 @@ mod tests {
         true
     }
 
-    extern "C" fn reject_metadata(_metadata: *mut c_void, _state: &mut CMetadataMap) -> bool {
+    extern "C" fn reject_metadata(_metadata: *mut c_void, _state: *mut CMetadataMap) -> bool {
         false
     }
 
@@ -1478,7 +1479,8 @@ mod tests {
         }
     }
 
-    extern "C" fn visit_metadata_from_map(metadata: *mut c_void, state: &mut CMetadataMap) -> bool {
+    extern "C" fn visit_metadata_from_map(metadata: *mut c_void, state: *mut CMetadataMap) -> bool {
+        let state = unsafe { &mut *state };
         let source = unsafe { &*metadata.cast::<CMetadataMap>() };
         unsafe {
             visit_metadata_map(
