@@ -103,7 +103,6 @@ fn decode_parquet_footer(footer: CParquetFooter) -> KernelResult<ParquetFooter> 
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
-    use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
 
     use delta_kernel::arrow::array::ffi::FFI_ArrowArray;
@@ -133,7 +132,7 @@ mod tests {
         _plan_proto: KernelBytesSlice,
         out: *mut EngineExecResult<CPlanResult>,
     ) {
-        let cell = unsafe { &*(context.unwrap().as_ptr() as *const Mutex<Option<CPlanResult>>) };
+        let cell = unsafe { &*(context as *const Mutex<Option<CPlanResult>>) };
         let plan = cell
             .lock()
             .unwrap()
@@ -146,7 +145,7 @@ mod tests {
     /// `expected_plan_result`, returning the raw result of `execute_op`.
     fn try_execute_dummy_op(expected_plan_result: CPlanResult) -> KernelResult<PlanResult> {
         let cell: Mutex<Option<CPlanResult>> = Mutex::new(Some(expected_plan_result));
-        let context = NonNull::new(&cell as *const Mutex<Option<CPlanResult>> as *mut c_void);
+        let context = &cell as *const Mutex<Option<CPlanResult>> as *mut c_void;
         let executor = unsafe { get_plan_executor(context, mock_execute_op) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
@@ -188,7 +187,7 @@ mod tests {
             unsafe { out.write(EngineExecResult::Failure(err)) };
         }
 
-        let executor = unsafe { get_plan_executor(None, fail_execute_op) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), fail_execute_op) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();
@@ -213,7 +212,7 @@ mod tests {
         ) {
         }
 
-        let executor = unsafe { get_plan_executor(None, noop_execute_op) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), noop_execute_op) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();
@@ -240,7 +239,7 @@ mod tests {
         }
 
         let iter = CEngineDataIterator {
-            state: None,
+            state: std::ptr::null_mut(),
             next: empty_data_next,
             free: noop_free,
         };
@@ -260,7 +259,7 @@ mod tests {
         }
 
         let iter = CFileMetaIterator {
-            state: None,
+            state: std::ptr::null_mut(),
             next: empty_file_meta_next,
             free: noop_free,
         };
@@ -280,7 +279,7 @@ mod tests {
         }
 
         let iter = CBytesIterator {
-            state: None,
+            state: std::ptr::null_mut(),
             next: empty_bytes_next,
             free: noop_free,
         };
@@ -340,7 +339,7 @@ mod tests {
             unsafe { out.write(EngineExecResult::Success(CPlanResult::Unit)) };
         }
 
-        let executor = unsafe { get_plan_executor(None, validate_op) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), validate_op) };
         let plan_executor: Arc<dyn PlanExecutor> = unsafe { executor.into_inner() };
 
         let url = Url::parse("memory:///table/").unwrap();

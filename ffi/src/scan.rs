@@ -1222,8 +1222,9 @@ mod scan_builder_tests {
     #[cfg(feature = "geo-type-in-dev")]
     extern "C" fn visit_geo_schema(
         _schema_ptr: *mut c_void,
-        state: &mut KernelSchemaVisitorState,
+        state: *mut KernelSchemaVisitorState,
     ) -> usize {
+        let state = unsafe { &mut *state };
         let geom = "geom";
         let crs = "OGC:CRS84";
         let geom_field_id = unsafe {
@@ -2071,8 +2072,9 @@ mod tests {
 
         extern "C" fn visit_false(
             _predicate: *mut c_void,
-            state: &mut KernelExpressionVisitorState,
+            state: *mut KernelExpressionVisitorState,
         ) -> usize {
+            let state = unsafe { &mut *state };
             visit_expression_literal_bool(state, false)
         }
 
@@ -2088,7 +2090,7 @@ mod tests {
         unsafe fn plan_based_engine(
             fallback: &Handle<SharedExternEngine>,
         ) -> Handle<SharedExternEngine> {
-            let executor = unsafe { get_plan_executor(None, unreachable_executor) };
+            let executor = unsafe { get_plan_executor(std::ptr::null_mut(), unreachable_executor) };
             unsafe {
                 get_plan_based_engine(
                     executor,

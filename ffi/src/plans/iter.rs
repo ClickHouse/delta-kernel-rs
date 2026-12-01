@@ -390,7 +390,6 @@ unsafe impl Send for FfiFileMetaIter {}
 mod tests {
     use std::collections::VecDeque;
     use std::ffi::c_void;
-    use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -437,7 +436,7 @@ mod tests {
     }
 
     extern "C" fn free_mock_iter<T>(state: NullableCvoid) {
-        let _ = unsafe { Box::from_raw(state.unwrap().as_ptr() as *mut MockIter<T>) };
+        let _ = unsafe { Box::from_raw(state as *mut MockIter<T>) };
     }
 
     // Builds an engine execution error whose message is a kernel-allocated `ExclusiveRustString`
@@ -472,14 +471,14 @@ mod tests {
             ))),
             OptionalValue::Some(EngineExecResult::Success(make_data_handle(5))),
         ]);
-        let state = NonNull::new(Box::into_raw(mock_iter) as *mut c_void);
+        let state = Box::into_raw(mock_iter) as *mut c_void;
 
         extern "C" fn next(
             state: NullableCvoid,
             out: *mut OptionalValue<EngineExecResult<Handle<ExclusiveEngineData>>>,
         ) {
             let mock_iter = unsafe {
-                &*(state.unwrap().as_ptr() as *const MockIter<Handle<ExclusiveEngineData>>)
+                &*(state as *const MockIter<Handle<ExclusiveEngineData>>)
             };
             let item = mock_iter
                 .items
@@ -542,14 +541,14 @@ mod tests {
             ))),
             OptionalValue::Some(EngineExecResult::Success(make_binary_ffi_array(b"world!"))),
         ]);
-        let state = NonNull::new(Box::into_raw(mock_iter) as *mut c_void);
+        let state = Box::into_raw(mock_iter) as *mut c_void;
 
         extern "C" fn next(
             state: NullableCvoid,
             out: *mut OptionalValue<EngineExecResult<FFI_ArrowArray>>,
         ) {
             let mock_iter =
-                unsafe { &*(state.unwrap().as_ptr() as *const MockIter<FFI_ArrowArray>) };
+                unsafe { &*(state as *const MockIter<FFI_ArrowArray>) };
             let item = mock_iter
                 .items
                 .lock()
@@ -620,7 +619,7 @@ mod tests {
         state: NullableCvoid,
         out: *mut OptionalValue<EngineExecResult<FFI_ArrowArray>>,
     ) {
-        let mock_iter = unsafe { &*(state.unwrap().as_ptr() as *const MockIter<FFI_ArrowArray>) };
+        let mock_iter = unsafe { &*(state as *const MockIter<FFI_ArrowArray>) };
         let item = mock_iter
             .items
             .lock()
@@ -650,7 +649,7 @@ mod tests {
                 300,
             )]))),
         ]);
-        let state = NonNull::new(Box::into_raw(mock_iter) as *mut c_void);
+        let state = Box::into_raw(mock_iter) as *mut c_void;
 
         let mut iter = FfiFileMetaIter::new(CFileMetaIterator {
             state,
@@ -702,12 +701,12 @@ mod tests {
                 999,
             )]))),
         ]);
-        let state = NonNull::new(Box::into_raw(mock_iter) as *mut c_void);
+        let state = Box::into_raw(mock_iter) as *mut c_void;
 
         // Helper fn for checking the queue length from `state` pointer
         let queue_len = || {
             let mock_iter =
-                unsafe { &*(state.unwrap().as_ptr() as *const MockIter<FFI_ArrowArray>) };
+                unsafe { &*(state as *const MockIter<FFI_ArrowArray>) };
             mock_iter.items.lock().unwrap().len()
         };
 
@@ -749,7 +748,7 @@ mod tests {
         extern "C" fn noop_free(_state: NullableCvoid) {}
 
         let mut iter = FfiEngineDataIter::new(CEngineDataIterator {
-            state: None,
+            state: std::ptr::null_mut(),
             next: noop_next,
             free: noop_free,
         });

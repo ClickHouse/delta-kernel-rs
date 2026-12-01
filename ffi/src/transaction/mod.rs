@@ -1684,7 +1684,7 @@ mod tests {
         use crate::delta_kernel_unity_catalog::{
             free_uc_commit_client, get_uc_commit_client, get_uc_committer, CommitRequest,
         };
-        use crate::{snapshot_publish_with_committer, Handle, NullableCvoid, OptionalValue};
+        use crate::{snapshot_publish_with_committer, NullableCvoid, OptionalValue};
 
         #[no_mangle]
         extern "C" fn test_uc_commit(
@@ -2307,8 +2307,9 @@ mod tests {
     #[cfg(feature = "geo-type-in-dev")]
     extern "C" fn visit_single_geometry_field_schema(
         _schema_ptr: *mut c_void,
-        state: &mut KernelSchemaVisitorState,
+        state: *mut KernelSchemaVisitorState,
     ) -> usize {
+        let state = unsafe { &mut *state };
         let name = "geom";
         let crs = "OGC:CRS84";
         let field_id = unsafe {

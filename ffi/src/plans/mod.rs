@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn plan_based_engine_works_after_fallback_handle_is_freed() {
-        let executor = unsafe { get_plan_executor(None, unreachable_callback) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), unreachable_callback) };
 
         // The caller retains ownership of the fallback engine handle. `shallow_copy` mimics C
         // passing the pointer by value, so we can still free our own handle afterward.
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn get_plan_based_engine_without_fallback_returns_plan_based_engine() {
-        let executor = unsafe { get_plan_executor(None, unreachable_callback) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), unreachable_callback) };
 
         let engine_handle =
             unsafe { get_plan_based_engine(executor, OptionalValue::None, allocate_err) };
@@ -164,7 +164,7 @@ mod tests {
     /// rather than delegating.
     #[test]
     fn without_fallback_unimplemented_operations_are_unsupported() {
-        let executor = unsafe { get_plan_executor(None, unreachable_callback) };
+        let executor = unsafe { get_plan_executor(std::ptr::null_mut(), unreachable_callback) };
         let engine_handle =
             unsafe { get_plan_based_engine(executor, OptionalValue::None, allocate_err) };
 
