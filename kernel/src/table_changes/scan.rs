@@ -19,9 +19,7 @@ use crate::scan::state_info::StateInfo;
 use crate::scan::{PartitionValuesOptions, PhysicalPredicate, StatsOptions};
 use crate::schema::{MetadataColumnSpec, SchemaRef};
 use crate::utils::FoldWithOption as _;
-use crate::{
-    Engine, EngineData, ExpressionRef, FileMeta, KernelError, KernelResult, PredicateRef,
-};
+use crate::{Engine, EngineData, ExpressionRef, FileMeta, KernelError, KernelResult, PredicateRef};
 
 /// The result of building a [`TableChanges`] scan over a table. This can be used to get the change
 /// data feed from the table.

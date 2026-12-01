@@ -2120,7 +2120,10 @@ fn mixed_and_non_stat_arm_still_prunes_via_stat_arm() {
             column_name!("stats_parsed.minValues.stat"),
             Scalar::Null(DataType::INTEGER),
         ),
-        (column_name!("stats_parsed.maxValues.stat"), Scalar::from(50i32)),
+        (
+            column_name!("stats_parsed.maxValues.stat"),
+            Scalar::from(50i32),
+        ),
     ]);
     let filter = DefaultKernelPredicateEvaluator::from(resolver);
     expect_eq!(
