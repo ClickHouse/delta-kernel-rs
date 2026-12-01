@@ -849,7 +849,7 @@ mod tests {
             ))
         };
         let lit = visit_expression_literal_int(state, 25);
-        visit_predicate_gt(state, col, lit)
+        unsafe { visit_predicate_gt(state, col, lit) }
     }
 
     // A predicate applied through the builder prunes streamed live Adds by their `add.stats`:
@@ -945,7 +945,7 @@ mod tests {
             ))
         };
         let lit = visit_expression_literal_int(state, 25);
-        visit_predicate_gt(state, col, lit)
+        unsafe { visit_predicate_gt(state, col, lit) }
     }
 
     // The predicate's selection vector must line up with the drained Arrow batch, not just the
