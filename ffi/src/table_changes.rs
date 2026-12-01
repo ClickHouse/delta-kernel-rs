@@ -44,7 +44,8 @@ pub unsafe extern "C" fn table_changes_from_version(
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    table_changes_impl(url, engine, start_version, None).into_extern_result(&engine)
+    crate::panic::catch_panic(|| table_changes_impl(url, engine, start_version, None))
+        .into_extern_result(&engine)
 }
 
 /// Get the table changes from the specified table between two versions
@@ -66,7 +67,8 @@ pub unsafe extern "C" fn table_changes_between_versions(
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    table_changes_impl(url, engine, start_version, end_version.into()).into_extern_result(&engine)
+    crate::panic::catch_panic(|| table_changes_impl(url, engine, start_version, end_version.into()))
+        .into_extern_result(&engine)
 }
 
 fn table_changes_impl(
@@ -164,7 +166,8 @@ pub unsafe extern "C" fn table_changes_scan(
     predicate: Option<&mut EnginePredicate>,
 ) -> ExternResult<Handle<SharedTableChangesScan>> {
     let table_changes = unsafe { table_changes.into_inner() };
-    table_changes_scan_impl(*table_changes, predicate).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| table_changes_scan_impl(*table_changes, predicate))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_impl(
@@ -264,8 +267,10 @@ pub unsafe extern "C" fn table_changes_scan_execute(
 ) -> ExternResult<Handle<SharedScanTableChangesIterator>> {
     let table_changes_scan = unsafe { table_changes_scan.as_ref() };
     let engine = unsafe { engine.clone_as_arc() };
-    table_changes_scan_execute_impl(table_changes_scan, engine.clone())
-        .into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| {
+        table_changes_scan_execute_impl(table_changes_scan, engine.clone())
+    })
+    .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_execute_impl(
@@ -307,7 +312,8 @@ pub unsafe extern "C" fn scan_table_changes_next(
     data: Handle<SharedScanTableChangesIterator>,
 ) -> ExternResult<*mut ArrowFFIData> {
     let data = unsafe { data.as_ref() };
-    scan_table_changes_next_impl(data).into_extern_result(&data.engine.as_ref())
+    crate::panic::catch_panic(|| scan_table_changes_next_impl(data))
+        .into_extern_result(&data.engine.as_ref())
 }
 
 fn scan_table_changes_next_impl(
@@ -381,8 +387,10 @@ pub unsafe extern "C" fn table_changes_scan_files_iter_init(
 ) -> ExternResult<Handle<SharedTableChangesScanFilesIterator>> {
     let table_changes_scan = unsafe { table_changes_scan.as_ref() };
     let engine = unsafe { engine.clone_as_arc() };
-    table_changes_scan_files_iter_init_impl(table_changes_scan, engine.clone())
-        .into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| {
+        table_changes_scan_files_iter_init_impl(table_changes_scan, engine.clone())
+    })
+    .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_files_iter_init_impl(
@@ -411,7 +419,7 @@ pub unsafe extern "C" fn table_changes_scan_files_next(
     callback: CCdfScanFileCallback,
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    table_changes_scan_files_next_impl(data, engine_context, callback)
+    crate::panic::catch_panic(|| table_changes_scan_files_next_impl(data, engine_context, callback))
         .into_extern_result(&data.engine.as_ref())
 }
 

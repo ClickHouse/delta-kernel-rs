@@ -109,7 +109,7 @@ pub unsafe extern "C" fn get_raw_arrow_data(
 ) -> ExternResult<*mut ArrowFFIData> {
     // TODO(frj): This consumes the handle. Is that what we really want?
     let data = unsafe { data.into_inner() };
-    get_raw_arrow_data_impl(data).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| get_raw_arrow_data_impl(data)).into_extern_result(&engine.as_ref())
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -161,7 +161,8 @@ pub unsafe extern "C" fn get_engine_data(
     schema: &FFI_ArrowSchema,
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
-    get_engine_data_impl(array, schema).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| get_engine_data_impl(array, schema))
+        .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "default-engine-base")]

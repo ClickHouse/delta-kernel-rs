@@ -2,7 +2,7 @@
 //!
 //! Caught panics use the existing Kernel error and tracing paths.
 
-use std::panic::{AssertUnwindSafe, Location, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe, Location};
 
 use delta_kernel::KernelError;
 

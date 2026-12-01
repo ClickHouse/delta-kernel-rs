@@ -152,8 +152,8 @@ pub extern "C" fn visit_expression_divide(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_lt(
     state: *mut KernelExpressionVisitorState,
@@ -166,8 +166,8 @@ pub unsafe extern "C" fn visit_predicate_lt(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_le(
     state: *mut KernelExpressionVisitorState,
@@ -181,8 +181,8 @@ pub unsafe extern "C" fn visit_predicate_le(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_gt(
     state: *mut KernelExpressionVisitorState,
@@ -195,8 +195,8 @@ pub unsafe extern "C" fn visit_predicate_gt(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_ge(
     state: *mut KernelExpressionVisitorState,
@@ -210,8 +210,8 @@ pub unsafe extern "C" fn visit_predicate_ge(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_eq(
     state: *mut KernelExpressionVisitorState,
@@ -224,8 +224,8 @@ pub unsafe extern "C" fn visit_predicate_eq(
 
 /// # Safety
 ///
-/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this through a function
-/// pointer, and the CFI type id of a reference does not match a C/C++ pointer.
+/// `state` must point to a valid visitor state. A raw pointer, not a reference: C++ calls this
+/// through a function pointer, and the CFI type id of a reference does not match a C/C++ pointer.
 #[no_mangle]
 pub unsafe extern "C" fn visit_predicate_ne(
     state: *mut KernelExpressionVisitorState,
@@ -269,7 +269,8 @@ pub unsafe extern "C" fn visit_expression_column(
     parts_len: usize,
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<usize> {
-    visit_expression_column_impl(state, parts, parts_len).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| visit_expression_column_impl(state, parts, parts_len))
+        .into_extern_result(&allocate_error)
 }
 /// # Safety
 /// `parts` must point to `parts_len` valid [`KernelStringSlice`], each valid for the
@@ -325,7 +326,8 @@ pub unsafe extern "C" fn visit_expression_literal_string(
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<usize> {
     let value = unsafe { String::try_from_slice(&value) };
-    visit_expression_literal_string_impl(state, value).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| visit_expression_literal_string_impl(state, value))
+        .into_extern_result(&allocate_error)
 }
 fn visit_expression_literal_string_impl(
     state: &mut KernelExpressionVisitorState,
@@ -465,8 +467,10 @@ pub extern "C" fn visit_expression_literal_decimal(
 ) -> ExternResult<usize> {
     // SAFETY: The allocate_error function pointer is provided by the engine and assumed valid.
     unsafe {
-        visit_expression_literal_decimal_impl(state, value_hi, value_lo, precision, scale)
-            .into_extern_result(&allocate_error)
+        crate::panic::catch_panic(|| {
+            visit_expression_literal_decimal_impl(state, value_hi, value_lo, precision, scale)
+        })
+        .into_extern_result(&allocate_error)
     }
 }
 
@@ -660,8 +664,10 @@ pub extern "C" fn visit_expression_literal_null(
 ) -> ExternResult<usize> {
     // SAFETY: The allocate_error function pointer is provided by the engine and assumed valid.
     unsafe {
-        visit_expression_literal_null_impl(state, type_tag, precision, scale)
-            .into_extern_result(&allocate_error)
+        crate::panic::catch_panic(|| {
+            visit_expression_literal_null_impl(state, type_tag, precision, scale)
+        })
+        .into_extern_result(&allocate_error)
     }
 }
 
@@ -755,7 +761,8 @@ pub unsafe extern "C" fn visit_engine_expression(
     engine_expression: &mut EngineExpression,
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<SharedExpression>> {
-    visit_engine_expression_impl(engine_expression).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| visit_engine_expression_impl(engine_expression))
+        .into_extern_result(&allocate_error)
 }
 
 fn visit_engine_expression_impl(
@@ -785,7 +792,8 @@ pub unsafe extern "C" fn visit_engine_predicate(
     engine_predicate: &mut EnginePredicate,
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<SharedPredicate>> {
-    visit_engine_predicate_impl(engine_predicate).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| visit_engine_predicate_impl(engine_predicate))
+        .into_extern_result(&allocate_error)
 }
 
 fn visit_engine_predicate_impl(
@@ -840,7 +848,8 @@ pub unsafe extern "C" fn visit_predicate_opaque(
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<usize> {
     let name = unsafe { String::try_from_slice(&name) };
-    visit_predicate_opaque_impl(state, name, children).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| visit_predicate_opaque_impl(state, name, children))
+        .into_extern_result(&allocate_error)
 }
 
 fn visit_predicate_opaque_impl(
@@ -886,8 +895,10 @@ pub unsafe extern "C" fn visit_predicate_opaque_with_eval(
     let name = unsafe { String::try_from_slice(&name) };
     // Wrap immediately so free_state fires exactly once on every exit path.
     let callbacks = Arc::new(FfiOpaqueEvalCallbacks::new(callbacks));
-    visit_predicate_opaque_with_eval_impl(state, name, children, callbacks)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_predicate_opaque_with_eval_impl(state, name, children, callbacks)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "default-engine-base")]

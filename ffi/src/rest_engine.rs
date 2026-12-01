@@ -738,7 +738,9 @@ mod tests {
         let mut config = test_c_rest_endpoint_config();
         config.files_prefix = kernel_string_slice!(prefix);
         config.entry_strip_prefix = kernel_string_slice!(prefix);
-        let rest = rest_builder_state_from_ffi(&config, None, std::ptr::null_mut(), test_allocate_error()).unwrap();
+        let rest =
+            rest_builder_state_from_ffi(&config, None, std::ptr::null_mut(), test_allocate_error())
+                .unwrap();
 
         let mut options = HashMap::new();
         options.insert(

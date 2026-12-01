@@ -46,12 +46,13 @@ pub unsafe extern "C" fn new_update_table_txn_builder(
     let engine = unsafe { engine.as_ref() };
     let engine_info: KernelResult<String> =
         unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
-    engine_info
-        .map(|engine_info| {
+    crate::panic::catch_panic(|| {
+        engine_info.map(|engine_info| {
             let snapshot = unsafe { snapshot.clone_as_arc() };
             Box::new(snapshot.update_table(operation.into(), engine_info, data_change)).into()
         })
-        .into_extern_result(&engine)
+    })
+    .into_extern_result(&engine)
 }
 
 /// Creates a builder with a connector-defined `operation` name and connector `engine_info`.
@@ -77,8 +78,8 @@ pub unsafe extern "C" fn new_update_table_txn_builder_with_custom_operation(
     let operation: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&operation) };
     let engine_info: KernelResult<String> =
         unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
-    operation
-        .and_then(|operation| {
+    crate::panic::catch_panic(|| {
+        operation.and_then(|operation| {
             let engine_info = engine_info?;
             let snapshot = unsafe { snapshot.clone_as_arc() };
             Ok(Box::new(snapshot.update_table(
@@ -88,7 +89,8 @@ pub unsafe extern "C" fn new_update_table_txn_builder_with_custom_operation(
             ))
             .into())
         })
-        .into_extern_result(&engine)
+    })
+    .into_extern_result(&engine)
 }
 
 /// Builds an update-table transaction with the default filesystem committer.
@@ -106,11 +108,13 @@ pub unsafe extern "C" fn update_table_txn_builder_build(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let builder = unsafe { *builder.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
-    update_table_txn_builder_build_with_committer_impl(
-        builder,
-        extern_engine,
-        Box::new(FileSystemCommitter::new()),
-    )
+    crate::panic::catch_panic(|| {
+        update_table_txn_builder_build_with_committer_impl(
+            builder,
+            extern_engine,
+            Box::new(FileSystemCommitter::new()),
+        )
+    })
     .into_extern_result(&extern_engine)
 }
 
@@ -132,8 +136,10 @@ pub unsafe extern "C" fn update_table_txn_builder_build_with_committer(
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let committer = unsafe { committer.into_inner() };
-    update_table_txn_builder_build_with_committer_impl(builder, engine, committer)
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        update_table_txn_builder_build_with_committer_impl(builder, engine, committer)
+    })
+    .into_extern_result(&engine)
 }
 
 fn update_table_txn_builder_build_with_committer_impl(
@@ -176,9 +182,10 @@ pub unsafe extern "C" fn update_table_txn_builder_with_correlation_id(
     let engine = unsafe { engine.as_ref() };
     let correlation_id: KernelResult<String> =
         unsafe { TryFromStringSlice::try_from_slice(&correlation_id) };
-    correlation_id
-        .map(|id| Box::new(builder.with_correlation_id(id)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        correlation_id.map(|id| Box::new(builder.with_correlation_id(id)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Replaces the operation parameters recorded in `commitInfo`.
@@ -199,14 +206,16 @@ pub unsafe extern "C" fn update_table_txn_builder_with_operation_parameters(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_nullable_string_map(
-            builder,
-            parameters,
-            UpdateTableTransactionBuilder::with_operation_parameters,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                parameters,
+                UpdateTableTransactionBuilder::with_operation_parameters,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -228,14 +237,16 @@ pub unsafe extern "C" fn update_table_txn_builder_with_operation_metrics(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_nullable_string_map(
-            builder,
-            metrics,
-            UpdateTableTransactionBuilder::with_operation_metrics,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                metrics,
+                UpdateTableTransactionBuilder::with_operation_metrics,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -258,15 +269,17 @@ pub unsafe extern "C" fn update_table_txn_builder_with_commit_info(
     let builder = unsafe { *builder.into_inner() };
     let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_commit_info(
-            builder,
-            commit_info,
-            schema,
-            UpdateTableTransactionBuilder::with_commit_info,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_commit_info(
+                builder,
+                commit_info,
+                schema,
+                UpdateTableTransactionBuilder::with_commit_info,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -295,8 +308,7 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata(
             UpdateTableTransactionBuilder::with_domain_metadata,
         )
     };
-    result
-        .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| result.map(|builder| Box::new(builder).into()))
         .into_extern_result(&engine)
 }
 
@@ -314,9 +326,10 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    decode_single_field(field)
-        .map(|field| Box::new(builder.add_column(field)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        decode_single_field(field).map(|field| Box::new(builder.add_column(field)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Adds a nullable field beneath a nested parent path.
@@ -335,10 +348,12 @@ pub unsafe extern "C" fn update_table_txn_builder_add_column_at(
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let parent = unsafe { decode_column_name(parent) };
-    parent
-        .and_then(|parent| decode_single_field(field).map(|field| (parent, field)))
-        .map(|(parent, field)| Box::new(builder.add_column_at(parent, field)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        parent
+            .and_then(|parent| decode_single_field(field).map(|field| (parent, field)))
+            .map(|(parent, field)| Box::new(builder.add_column_at(parent, field)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Changes the field at a possibly nested path from non-nullable to nullable.
@@ -355,9 +370,11 @@ pub unsafe extern "C" fn update_table_txn_builder_set_nullable(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe { decode_column_name(column) }
-        .map(|column| Box::new(builder.set_nullable(column)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        unsafe { decode_column_name(column) }
+            .map(|column| Box::new(builder.set_nullable(column)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 unsafe fn decode_column_name(column: &FfiColumnName) -> KernelResult<ColumnName> {
@@ -399,9 +416,10 @@ pub unsafe extern "C" fn update_table_txn_with_transaction_id(
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-    app_id
-        .map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        app_id.map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Replaces operation metrics after writing and before commit.
@@ -421,9 +439,11 @@ pub unsafe extern "C" fn update_table_txn_with_operation_metrics(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe { apply_nullable_string_map(txn, metrics, Transaction::with_operation_metrics) }
-        .map(|txn| Box::new(txn).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        unsafe { apply_nullable_string_map(txn, metrics, Transaction::with_operation_metrics) }
+            .map(|txn| Box::new(txn).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Replaces the connector-defined `commitInfo` row after writing and before commit.
@@ -445,9 +465,11 @@ pub unsafe extern "C" fn update_table_txn_with_commit_info(
     let txn = unsafe { *txn.into_inner() };
     let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe { apply_commit_info(txn, commit_info, schema, Transaction::with_commit_info) }
-        .map(|txn| Box::new(txn).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        unsafe { apply_commit_info(txn, commit_info, schema, Transaction::with_commit_info) }
+            .map(|txn| Box::new(txn).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Free an existing-table transaction handle without committing.
@@ -510,15 +532,17 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_domain_metadata(
-            txn,
-            domain,
-            configuration,
-            Transaction::with_domain_metadata,
-        )
-    }
-    .map(|txn| Box::new(txn).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_domain_metadata(
+                txn,
+                domain,
+                configuration,
+                Transaction::with_domain_metadata,
+            )
+        }
+        .map(|txn| Box::new(txn).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -537,9 +561,10 @@ pub unsafe extern "C" fn update_table_txn_with_domain_metadata_removed(
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
-    domain
-        .map(|domain| Box::new(txn.with_domain_metadata_removed(domain)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        domain.map(|domain| Box::new(txn.with_domain_metadata_removed(domain)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Adds a domain-metadata removal to the builder.
@@ -557,9 +582,10 @@ pub unsafe extern "C" fn update_table_txn_builder_with_domain_metadata_removed(
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let domain: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&domain) };
-    domain
-        .map(|domain| Box::new(builder.with_domain_metadata_removed(domain)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        domain.map(|domain| Box::new(builder.with_domain_metadata_removed(domain)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Set an explicit row-tracking high-water mark for this transaction.
@@ -585,7 +611,8 @@ pub unsafe extern "C" fn update_table_txn_with_row_tracking_high_water_mark(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let txn = unsafe { txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    with_row_tracking_high_water_mark_impl(*txn, high_water_mark).into_extern_result(&engine)
+    crate::panic::catch_panic(|| with_row_tracking_high_water_mark_impl(*txn, high_water_mark))
+        .into_extern_result(&engine)
 }
 
 fn with_row_tracking_high_water_mark_impl(
@@ -610,7 +637,8 @@ pub unsafe extern "C" fn update_table_txn_with_root_manifest_file(
 ) -> ExternResult<Handle<ExclusiveUpdateTableTransaction>> {
     let txn = unsafe { txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    with_root_manifest_file_impl(*txn, file).into_extern_result(&engine)
+    crate::panic::catch_panic(|| with_root_manifest_file_impl(*txn, file))
+        .into_extern_result(&engine)
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -685,7 +713,7 @@ pub unsafe extern "C" fn update_table_txn_remove_files(
         txn.remove_files(filtered);
         Ok(true)
     })();
-    result.into_extern_result(&engine)
+    crate::panic::catch_panic(|| result).into_extern_result(&engine)
 }
 
 /// Marks the update as a blind append assertion.
@@ -720,6 +748,6 @@ pub unsafe extern "C" fn update_table_txn_commit(
     let txn = unsafe { txn.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
     let engine = extern_engine.engine();
-    commit_result_to_committed_handle(txn.commit(engine.as_ref()))
+    crate::panic::catch_panic(|| commit_result_to_committed_handle(txn.commit(engine.as_ref())))
         .into_extern_result(&extern_engine)
 }

@@ -136,7 +136,8 @@ pub unsafe extern "C" fn incremental_scan_builder_with_predicate(
 ) -> ExternResult<Handle<ExclusiveIncrementalScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { builder.into_inner() };
-    incremental_scan_builder_with_predicate_impl(*builder, predicate).into_extern_result(&engine)
+    crate::panic::catch_panic(|| incremental_scan_builder_with_predicate_impl(*builder, predicate))
+        .into_extern_result(&engine)
 }
 
 fn incremental_scan_builder_with_predicate_impl(
@@ -169,7 +170,8 @@ pub unsafe extern "C" fn incremental_scan_builder_build(
 ) -> ExternResult<OptionalValue<Handle<SharedIncrementalScanStream>>> {
     let builder = unsafe { builder.into_inner() };
     let engine = builder.engine.clone();
-    incremental_scan_builder_build_impl(*builder).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| incremental_scan_builder_build_impl(*builder))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn incremental_scan_builder_build_impl(
@@ -227,7 +229,8 @@ pub unsafe extern "C" fn incremental_scan_stream_next_arrow(
     stream: Handle<SharedIncrementalScanStream>,
 ) -> ExternResult<*mut ScanMetadataArrowResult> {
     let stream = unsafe { stream.as_ref() };
-    incremental_scan_stream_next_arrow_impl(stream).into_extern_result(&stream.engine.as_ref())
+    crate::panic::catch_panic(|| incremental_scan_stream_next_arrow_impl(stream))
+        .into_extern_result(&stream.engine.as_ref())
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -287,7 +290,8 @@ pub unsafe extern "C" fn incremental_scan_stream_into_summary(
 ) -> ExternResult<Handle<SharedIncrementalScanSummary>> {
     let inner_stream = unsafe { stream.into_inner() };
     let engine = inner_stream.engine.clone();
-    incremental_scan_stream_into_summary_impl(&inner_stream).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| incremental_scan_stream_into_summary_impl(&inner_stream))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn incremental_scan_stream_into_summary_impl(
@@ -512,8 +516,7 @@ mod tests {
         path: KernelStringSlice,
         dv_unique_id: KernelStringSlice,
     ) {
-        let keys =
-            engine_context as *const RefCell<Vec<(String, Option<String>)>>;
+        let keys = engine_context as *const RefCell<Vec<(String, Option<String>)>>;
         let path = unsafe { String::try_from_slice(&path) }.unwrap();
         let dv = unsafe { String::try_from_slice(&dv_unique_id) }.unwrap();
         let dv = if dv.is_empty() { None } else { Some(dv) };

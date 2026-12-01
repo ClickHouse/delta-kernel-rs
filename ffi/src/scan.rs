@@ -9,9 +9,7 @@ use delta_kernel::scan::state::{DvInfo, ScanFile};
 use delta_kernel::scan::{PartitionValuesOptions, Scan, ScanBuilder, ScanMetadata, StatsOptions};
 use delta_kernel::schema::MetadataValue;
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{
-    ExpressionRef, KernelError, KernelResult, KernelResultIteratorStatic,
-};
+use delta_kernel::{ExpressionRef, KernelError, KernelResult, KernelResultIteratorStatic};
 use delta_kernel_ffi_macros::handle_descriptor;
 use derive_more::From;
 use tracing::debug;
@@ -164,7 +162,8 @@ pub unsafe extern "C" fn selection_vector_from_scan_metadata(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<KernelBoolSlice> {
     let scan_metadata = unsafe { scan_metadata.as_ref() };
-    selection_vector_from_scan_metadata_impl(scan_metadata).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| selection_vector_from_scan_metadata_impl(scan_metadata))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn selection_vector_from_scan_metadata_impl(
@@ -196,7 +195,8 @@ pub unsafe extern "C" fn scan(
     schema: Option<&EngineSchema>,
 ) -> ExternResult<Handle<SharedScan>> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
-    scan_impl(snapshot, predicate, schema).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| scan_impl(snapshot, predicate, schema))
+        .into_extern_result(&engine.as_ref())
 }
 
 /// Decode an [`EnginePredicate`] into a kernel [`Predicate`] by running the engine's visitor.
@@ -295,8 +295,7 @@ pub unsafe extern "C" fn scan_builder_with_predicate(
 ) -> ExternResult<Handle<ExclusiveScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { builder.into_inner() };
-    apply_predicate(*builder, predicate)
-        .map(|b| Box::new(b).into())
+    crate::panic::catch_panic(|| apply_predicate(*builder, predicate).map(|b| Box::new(b).into()))
         .into_extern_result(&engine)
 }
 
@@ -319,7 +318,8 @@ pub unsafe extern "C" fn scan_builder_with_schema(
     schema: &EngineSchema,
 ) -> ExternResult<Handle<ExclusiveScanBuilder>> {
     let engine = unsafe { engine.as_ref() };
-    scan_builder_with_schema_impl(builder, schema).into_extern_result(&engine)
+    crate::panic::catch_panic(|| scan_builder_with_schema_impl(builder, schema))
+        .into_extern_result(&engine)
 }
 
 fn scan_builder_with_schema_impl(
@@ -383,9 +383,7 @@ pub unsafe extern "C" fn scan_builder_build(
 ) -> ExternResult<Handle<SharedScan>> {
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { builder.into_inner() };
-    builder
-        .build()
-        .map(|scan| Arc::new(scan).into())
+    crate::panic::catch_panic(|| builder.build().map(|scan| Arc::new(scan).into()))
         .into_extern_result(&engine)
 }
 
@@ -461,7 +459,7 @@ pub unsafe extern "C" fn scan_declarative_metadata_plan(
     let scan = unsafe { scan.as_ref() };
     let extern_engine = unsafe { engine.as_ref() };
     let inner_engine = extern_engine.engine();
-    scan_declarative_metadata_plan_impl(scan, inner_engine.as_ref())
+    crate::panic::catch_panic(|| scan_declarative_metadata_plan_impl(scan, inner_engine.as_ref()))
         .into_extern_result(&extern_engine)
 }
 
@@ -529,7 +527,8 @@ pub unsafe extern "C" fn scan_metadata_iter_init(
 ) -> ExternResult<Handle<SharedScanMetadataIterator>> {
     let engine = unsafe { engine.clone_as_arc() };
     let scan = unsafe { scan.as_ref() };
-    scan_metadata_iter_init_impl(&engine, scan).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| scan_metadata_iter_init_impl(&engine, scan))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn scan_metadata_iter_init_impl(
@@ -566,7 +565,7 @@ pub unsafe extern "C" fn scan_metadata_next(
     ),
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    scan_metadata_next_impl(data, engine_context, engine_visitor)
+    crate::panic::catch_panic(|| scan_metadata_next_impl(data, engine_context, engine_visitor))
         .into_extern_result(&data.engine.as_ref())
 }
 fn scan_metadata_next_impl(
@@ -643,12 +642,12 @@ pub unsafe extern "C" fn dv_info_has_vector(dv_info: Handle<SharedDvInfo>) -> bo
 /// * `size`: an `i64` which is the size of the file
 /// * `mod_time`: an `i64` which is the time the file was created, as milliseconds since the epoch
 /// * `dv_info`: a [`Handle<SharedDvInfo>`] which allows getting the selection vector for this file.
-///   The engine can store this handle and parse it later in a different thread for better parallelization.
-///   The engine must call `free_kernel_dv_info` when done with it.
-/// * `transform`: An optional expression handle. If present, it _must_ be applied to physical data to
-///   convert it to the correct logical format. The engine can store this handle and parse it later in
-///   a different thread for better parallelization. The engine must call `free_kernel_expression` when
-///   done with it.
+///   The engine can store this handle and parse it later in a different thread for better
+///   parallelization. The engine must call `free_kernel_dv_info` when done with it.
+/// * `transform`: An optional expression handle. If present, it _must_ be applied to physical data
+///   to convert it to the correct logical format. The engine can store this handle and parse it
+///   later in a different thread for better parallelization. The engine must call
+///   `free_kernel_expression` when done with it.
 /// * `partition_values`: [DEPRECATED] a `HashMap<String, String>` which are partition values
 ///
 /// The callback should return `true` to continue iteration, or `false` to stop early.
@@ -685,7 +684,8 @@ pub unsafe extern "C" fn get_from_string_map(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<NullableCvoid> {
     let engine = unsafe { engine.as_ref() };
-    get_from_string_map_impl(map, key, allocate_fn).into_extern_result(&engine)
+    crate::panic::catch_panic(|| get_from_string_map_impl(map, key, allocate_fn))
+        .into_extern_result(&engine)
 }
 fn get_from_string_map_impl(
     map: &CStringMap,
@@ -803,7 +803,8 @@ pub unsafe extern "C" fn get_from_metadata_map(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<NullableCvoid> {
     let engine = unsafe { engine.as_ref() };
-    get_from_metadata_map_impl(map, key, kind_out, allocate_fn).into_extern_result(&engine)
+    crate::panic::catch_panic(|| get_from_metadata_map_impl(map, key, kind_out, allocate_fn))
+        .into_extern_result(&engine)
 }
 fn get_from_metadata_map_impl(
     map: &CMetadataMap,
@@ -915,9 +916,7 @@ pub unsafe extern "C" fn cardinality_from_dv(
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<OptionalValue<u64>> {
     unsafe {
-        dv_info
-            .cardinality()
-            .map(Into::into)
+        crate::panic::catch_panic(|| dv_info.cardinality().map(Into::into))
             .into_extern_result(&allocate_error)
     }
 }
@@ -935,7 +934,8 @@ pub unsafe extern "C" fn selection_vector_from_dv(
     let dv_info_ref = unsafe { dv_info.as_ref() };
     let engine = unsafe { engine.as_ref() };
     let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
-    selection_vector_from_dv_impl(&dv_info_ref.info, engine, root_url).into_extern_result(&engine)
+    crate::panic::catch_panic(|| selection_vector_from_dv_impl(&dv_info_ref.info, engine, root_url))
+        .into_extern_result(&engine)
 }
 
 fn selection_vector_from_dv_impl(
@@ -962,7 +962,8 @@ pub unsafe extern "C" fn row_indexes_from_dv(
     let dv_info_ref = unsafe { dv_info.as_ref() };
     let engine = unsafe { engine.as_ref() };
     let root_url = unsafe { unwrap_and_parse_path_as_url(root_url) };
-    row_indexes_from_dv_impl(&dv_info_ref.info, engine, root_url).into_extern_result(&engine)
+    crate::panic::catch_panic(|| row_indexes_from_dv_impl(&dv_info_ref.info, engine, root_url))
+        .into_extern_result(&engine)
 }
 
 fn row_indexes_from_dv_impl(
@@ -1034,7 +1035,8 @@ pub unsafe extern "C" fn visit_scan_metadata(
 ) -> ExternResult<bool> {
     let scan_metadata = unsafe { scan_metadata.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    visit_scan_metadata_impl(scan_metadata, engine_context, callback).into_extern_result(&engine)
+    crate::panic::catch_panic(|| visit_scan_metadata_impl(scan_metadata, engine_context, callback))
+        .into_extern_result(&engine)
 }
 fn visit_scan_metadata_impl(
     scan_metadata: &ScanMetadata,
@@ -1096,7 +1098,7 @@ pub unsafe extern "C" fn scan_metadata_next_arrow(
 ) -> ExternResult<*mut ScanMetadataArrowResult> {
     let data = unsafe { data.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    scan_metadata_next_arrow_impl(data).into_extern_result(&engine)
+    crate::panic::catch_panic(|| scan_metadata_next_arrow_impl(data)).into_extern_result(&engine)
 }
 
 #[cfg(feature = "default-engine-base")]

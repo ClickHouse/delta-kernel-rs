@@ -31,8 +31,8 @@ pub unsafe extern "C" fn get_domain_metadata(
     let snapshot = unsafe { snapshot.as_ref() };
     let engine = unsafe { engine.as_ref() };
     let domain = unsafe { String::try_from_slice(&domain) };
-
-    get_domain_metadata_impl(snapshot, domain, engine, allocate_fn).into_extern_result(&engine)
+    crate::panic::catch_panic(|| get_domain_metadata_impl(snapshot, domain, engine, allocate_fn))
+        .into_extern_result(&engine)
 }
 
 fn get_domain_metadata_impl(
@@ -65,10 +65,12 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark(
 ) -> ExternResult<OptionalValue<i64>> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    snapshot
-        .get_row_tracking_high_water_mark(engine_ref.engine().as_ref())
-        .map(OptionalValue::from)
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        snapshot
+            .get_row_tracking_high_water_mark(engine_ref.engine().as_ref())
+            .map(OptionalValue::from)
+    })
+    .into_extern_result(&engine_ref)
 }
 
 /// Signature of the callback invoked once per clustering column by
@@ -124,8 +126,10 @@ pub unsafe extern "C" fn visit_clustering_columns(
 ) -> ExternResult<OptionalValue<usize>> {
     let snapshot = unsafe { snapshot.as_ref() };
     let engine = unsafe { engine.as_ref() };
-    visit_clustering_columns_impl(snapshot, engine, engine_context, visitor)
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        visit_clustering_columns_impl(snapshot, engine, engine_context, visitor)
+    })
+    .into_extern_result(&engine)
 }
 
 fn visit_clustering_columns_impl(
@@ -172,9 +176,10 @@ pub unsafe extern "C" fn visit_domain_metadata(
 ) -> ExternResult<bool> {
     let snapshot = unsafe { snapshot.as_ref() };
     let engine = unsafe { engine.as_ref() };
-
-    visit_domain_metadata_impl(snapshot, engine, engine_context, visitor)
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        visit_domain_metadata_impl(snapshot, engine, engine_context, visitor)
+    })
+    .into_extern_result(&engine)
 }
 
 fn visit_domain_metadata_impl(

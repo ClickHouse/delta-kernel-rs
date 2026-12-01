@@ -75,8 +75,10 @@ pub unsafe extern "C" fn commit_range_builder_for(
     let engine_ref = unsafe { engine.as_ref() };
     let engine_arc = unsafe { engine.clone_as_arc() };
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    url.map(|url| make_commit_range_builder(url, start_version, engine_arc))
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        url.map(|url| make_commit_range_builder(url, start_version, engine_arc))
+    })
+    .into_extern_result(&engine_ref)
 }
 
 /// Pin the end version of the range. When omitted, the range extends to the latest committed
@@ -121,7 +123,7 @@ pub unsafe extern "C" fn commit_range_builder_with_log_tail(
         builder.max_catalog_version = Some(max_catalog_version);
         builder.into()
     });
-    result.into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| result).into_extern_result(&engine.as_ref())
 }
 
 /// Set the maximum catalog-ratified version on the builder.
@@ -155,7 +157,8 @@ pub unsafe extern "C" fn commit_range_builder_build(
 ) -> ExternResult<Handle<SharedCommitRange>> {
     let builder_box = unsafe { builder.into_inner() };
     let engine = builder_box.engine.clone();
-    commit_range_builder_build_impl(*builder_box).into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| commit_range_builder_build_impl(*builder_box))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn commit_range_builder_build_impl(
@@ -315,7 +318,8 @@ pub unsafe extern "C" fn commit_action_get_actions(
     let engine_ref = unsafe { engine.as_ref() };
     let commit_action = unsafe { commit_action.as_ref() };
     let engine_arc = unsafe { engine.clone_as_arc() };
-    commit_action_get_actions_impl(commit_action, engine_arc).into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| commit_action_get_actions_impl(commit_action, engine_arc))
+        .into_extern_result(&engine_ref)
 }
 
 fn commit_action_get_actions_impl(
@@ -380,7 +384,7 @@ pub unsafe extern "C" fn commit_range_commits(
     let commit_range = unsafe { commit_range.as_ref() };
     let engine_arc = unsafe { engine.clone_as_arc() };
     let actions = unsafe { parse_actions(actions, actions_len) };
-    commit_range_commits_impl(commit_range, engine_arc, None, actions)
+    crate::panic::catch_panic(|| commit_range_commits_impl(commit_range, engine_arc, None, actions))
         .into_extern_result(&engine_ref)
 }
 
@@ -411,8 +415,10 @@ pub unsafe extern "C" fn commit_range_commits_with_snapshot(
     let engine_arc = unsafe { engine.clone_as_arc() };
     let start_snapshot = unsafe { start_snapshot.clone_as_arc() };
     let actions = unsafe { parse_actions(actions, actions_len) };
-    commit_range_commits_impl(commit_range, engine_arc, Some(start_snapshot), actions)
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        commit_range_commits_impl(commit_range, engine_arc, Some(start_snapshot), actions)
+    })
+    .into_extern_result(&engine_ref)
 }
 
 fn commit_range_commits_impl(
@@ -449,8 +455,10 @@ pub unsafe extern "C" fn commit_range_commits_next(
     ),
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    commit_range_commits_next_impl(data, engine_context, engine_visitor)
-        .into_extern_result(&data.engine.as_ref())
+    crate::panic::catch_panic(|| {
+        commit_range_commits_next_impl(data, engine_context, engine_visitor)
+    })
+    .into_extern_result(&data.engine.as_ref())
 }
 
 fn commit_range_commits_next_impl(

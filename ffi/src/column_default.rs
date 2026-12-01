@@ -76,7 +76,8 @@ pub unsafe extern "C" fn update_table_txn_visit_top_level_column_defaults(
 ) -> ExternResult<usize> {
     let engine = unsafe { engine.as_ref() };
     let txn = unsafe { txn.as_ref() };
-    visit_top_level_column_defaults_impl(txn, engine_context, visitor).into_extern_result(&engine)
+    crate::panic::catch_panic(|| visit_top_level_column_defaults_impl(txn, engine_context, visitor))
+        .into_extern_result(&engine)
 }
 
 fn visit_top_level_column_defaults_impl(
@@ -120,8 +121,7 @@ mod tests {
         name: KernelStringSlice,
         raw_sql: KernelStringSlice,
     ) {
-        let collected: *mut Vec<VisitedDefault> = engine_context
-            .cast::<Vec<VisitedDefault>>();
+        let collected: *mut Vec<VisitedDefault> = engine_context.cast::<Vec<VisitedDefault>>();
         let visited = unsafe {
             VisitedDefault {
                 name: String::try_from_slice(&name).unwrap(),

@@ -37,9 +37,10 @@ pub unsafe extern "C" fn create_table_txn_with_transaction_id(
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-    app_id
-        .map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        app_id.map(|app_id| Box::new(txn.with_transaction_id(app_id, version)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Replaces create-table operation metrics after writing and before commit.
@@ -56,10 +57,12 @@ pub unsafe extern "C" fn create_table_txn_with_operation_metrics(
 ) -> ExternResult<Handle<ExclusiveCreateTableTransaction>> {
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_nullable_string_map(txn, metrics, CreateTableTransaction::with_operation_metrics)
-    }
-    .map(|txn| Box::new(txn).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_nullable_string_map(txn, metrics, CreateTableTransaction::with_operation_metrics)
+        }
+        .map(|txn| Box::new(txn).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -79,15 +82,17 @@ pub unsafe extern "C" fn create_table_txn_with_commit_info(
     let txn = unsafe { *txn.into_inner() };
     let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_commit_info(
-            txn,
-            commit_info,
-            schema,
-            CreateTableTransaction::with_commit_info,
-        )
-    }
-    .map(|txn| Box::new(txn).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_commit_info(
+                txn,
+                commit_info,
+                schema,
+                CreateTableTransaction::with_commit_info,
+            )
+        }
+        .map(|txn| Box::new(txn).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -120,15 +125,17 @@ pub unsafe extern "C" fn create_table_txn_with_domain_metadata(
 ) -> ExternResult<Handle<ExclusiveCreateTableTransaction>> {
     let txn = unsafe { *txn.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_domain_metadata(
-            txn,
-            domain,
-            configuration,
-            CreateTableTransaction::with_domain_metadata,
-        )
-    }
-    .map(|txn| Box::new(txn).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_domain_metadata(
+                txn,
+                domain,
+                configuration,
+                CreateTableTransaction::with_domain_metadata,
+            )
+        }
+        .map(|txn| Box::new(txn).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -167,7 +174,7 @@ pub unsafe extern "C" fn create_table_txn_commit(
     let txn = unsafe { txn.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
     let engine = extern_engine.engine();
-    commit_result_to_committed_handle(txn.commit(engine.as_ref()))
+    crate::panic::catch_panic(|| commit_result_to_committed_handle(txn.commit(engine.as_ref())))
         .into_extern_result(&extern_engine)
 }
 
@@ -201,9 +208,10 @@ pub unsafe extern "C" fn create_table_txn_builder_with_correlation_id(
     let engine = unsafe { engine.as_ref() };
     let correlation_id: KernelResult<String> =
         unsafe { TryFromStringSlice::try_from_slice(&correlation_id) };
-    correlation_id
-        .map(|id| Box::new(builder.with_correlation_id(id)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        correlation_id.map(|id| Box::new(builder.with_correlation_id(id)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Replaces create-table operation parameters recorded in `commitInfo`.
@@ -223,14 +231,16 @@ pub unsafe extern "C" fn create_table_txn_builder_with_operation_parameters(
 ) -> ExternResult<Handle<ExclusiveCreateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_nullable_string_map(
-            builder,
-            parameters,
-            CreateTableTransactionBuilder::with_operation_parameters,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                parameters,
+                CreateTableTransactionBuilder::with_operation_parameters,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -251,14 +261,16 @@ pub unsafe extern "C" fn create_table_txn_builder_with_operation_metrics(
 ) -> ExternResult<Handle<ExclusiveCreateTableTransactionBuilder>> {
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_nullable_string_map(
-            builder,
-            metrics,
-            CreateTableTransactionBuilder::with_operation_metrics,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_nullable_string_map(
+                builder,
+                metrics,
+                CreateTableTransactionBuilder::with_operation_metrics,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -281,15 +293,17 @@ pub unsafe extern "C" fn create_table_txn_builder_with_commit_info(
     let builder = unsafe { *builder.into_inner() };
     let commit_info = unsafe { commit_info.into_inner() };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        apply_commit_info(
-            builder,
-            commit_info,
-            schema,
-            CreateTableTransactionBuilder::with_commit_info,
-        )
-    }
-    .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| {
+        unsafe {
+            apply_commit_info(
+                builder,
+                commit_info,
+                schema,
+                CreateTableTransactionBuilder::with_commit_info,
+            )
+        }
+        .map(|builder| Box::new(builder).into())
+    })
     .into_extern_result(&engine)
 }
 
@@ -311,9 +325,10 @@ pub unsafe extern "C" fn create_table_txn_builder_with_transaction_id(
     let builder = unsafe { *builder.into_inner() };
     let engine = unsafe { engine.as_ref() };
     let app_id: KernelResult<String> = unsafe { TryFromStringSlice::try_from_slice(&app_id) };
-    app_id
-        .map(|app_id| Box::new(builder.with_transaction_id(app_id, version)).into())
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        app_id.map(|app_id| Box::new(builder.with_transaction_id(app_id, version)).into())
+    })
+    .into_extern_result(&engine)
 }
 
 /// Adds user-controlled domain metadata to the create-table builder.
@@ -341,8 +356,7 @@ pub unsafe extern "C" fn create_table_txn_builder_with_domain_metadata(
             CreateTableTransactionBuilder::with_domain_metadata,
         )
     };
-    result
-        .map(|builder| Box::new(builder).into())
+    crate::panic::catch_panic(|| result.map(|builder| Box::new(builder).into()))
         .into_extern_result(&engine)
 }
 
@@ -395,8 +409,10 @@ pub unsafe extern "C" fn create_table_txn_builder_with_clustering_columns(
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { *builder.into_inner() };
     let columns = unsafe { collect_create_table_columns(columns, num_columns) };
-    create_table_txn_builder_with_data_layout_impl(builder, columns.map(DataLayout::clustered))
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        create_table_txn_builder_with_data_layout_impl(builder, columns.map(DataLayout::clustered))
+    })
+    .into_extern_result(&engine)
 }
 
 /// Set a partitioned data layout on a [`CreateTableTransactionBuilder`] from an array of top-level
@@ -420,8 +436,13 @@ pub unsafe extern "C" fn create_table_txn_builder_with_partition_columns(
     let engine = unsafe { engine.as_ref() };
     let builder = unsafe { *builder.into_inner() };
     let columns = unsafe { collect_create_table_columns(columns, num_columns) };
-    create_table_txn_builder_with_data_layout_impl(builder, columns.map(DataLayout::partitioned))
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        create_table_txn_builder_with_data_layout_impl(
+            builder,
+            columns.map(DataLayout::partitioned),
+        )
+    })
+    .into_extern_result(&engine)
 }
 
 /// Applies a parsed layout while preserving consuming-handle semantics on parse failure.
@@ -459,7 +480,8 @@ pub unsafe extern "C" fn new_create_table_txn_builder(
     let engine = unsafe { engine.as_ref() };
     let path = unsafe { TryFromStringSlice::try_from_slice(&path) };
     let info = unsafe { TryFromStringSlice::try_from_slice(&engine_info) };
-    new_create_table_txn_builder_impl(path, schema, info, data_change).into_extern_result(&engine)
+    crate::panic::catch_panic(|| new_create_table_txn_builder_impl(path, schema, info, data_change))
+        .into_extern_result(&engine)
 }
 
 fn new_create_table_txn_builder_impl(
@@ -499,8 +521,10 @@ pub unsafe extern "C" fn create_table_txn_builder_with_table_property(
     let builder = unsafe { *builder.into_inner() };
     let key = unsafe { TryFromStringSlice::try_from_slice(&key) };
     let value = unsafe { TryFromStringSlice::try_from_slice(&value) };
-    create_table_txn_builder_with_table_property_impl(builder, key, value)
-        .into_extern_result(&engine)
+    crate::panic::catch_panic(|| {
+        create_table_txn_builder_with_table_property_impl(builder, key, value)
+    })
+    .into_extern_result(&engine)
 }
 
 fn create_table_txn_builder_with_table_property_impl(
@@ -528,8 +552,10 @@ pub unsafe extern "C" fn create_table_txn_builder_build(
     let builder = unsafe { *builder.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
     let committer = Box::new(FileSystemCommitter::new());
-    create_table_txn_builder_build_impl(builder, committer, extern_engine)
-        .into_extern_result(&extern_engine)
+    crate::panic::catch_panic(|| {
+        create_table_txn_builder_build_impl(builder, committer, extern_engine)
+    })
+    .into_extern_result(&extern_engine)
 }
 
 /// Build a create-table transaction with a custom committer. Same as
@@ -549,8 +575,10 @@ pub unsafe extern "C" fn create_table_txn_builder_build_with_committer(
     let builder = unsafe { *builder.into_inner() };
     let extern_engine = unsafe { engine.as_ref() };
     let committer = unsafe { committer.into_inner() };
-    create_table_txn_builder_build_impl(builder, committer, extern_engine)
-        .into_extern_result(&extern_engine)
+    crate::panic::catch_panic(|| {
+        create_table_txn_builder_build_impl(builder, committer, extern_engine)
+    })
+    .into_extern_result(&extern_engine)
 }
 
 fn create_table_txn_builder_build_impl(

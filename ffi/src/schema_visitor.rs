@@ -93,8 +93,7 @@ pub unsafe extern "C" fn visit_metadata_value(
 ) -> ExternResult<bool> {
     let key = unsafe { TryFromStringSlice::try_from_slice(&key) };
     let value = unsafe { TryFromStringSlice::try_from_slice(&value) };
-    visit_metadata_value_impl(state, key, kind, value)
-        .map(|()| true)
+    crate::panic::catch_panic(|| visit_metadata_value_impl(state, key, kind, value).map(|()| true))
         .into_extern_result(&allocate_error)
 }
 
@@ -209,8 +208,10 @@ pub unsafe extern "C" fn visit_field_string(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::String, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::String, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a long field. Long fields store 64-bit signed integers.
@@ -230,8 +231,10 @@ pub unsafe extern "C" fn visit_field_long(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Long, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Long, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit an integer field. Integer fields store 32-bit signed integers.
@@ -251,8 +254,10 @@ pub unsafe extern "C" fn visit_field_integer(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Integer, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Integer, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a short field. Short fields store 16-bit signed integers.
@@ -272,8 +277,10 @@ pub unsafe extern "C" fn visit_field_short(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Short, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Short, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a byte field. Byte fields store 8-bit signed integers.
@@ -293,8 +300,10 @@ pub unsafe extern "C" fn visit_field_byte(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Byte, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Byte, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a float field. Float fields store 32-bit floating point numbers.
@@ -314,8 +323,10 @@ pub unsafe extern "C" fn visit_field_float(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Float, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Float, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a double field. Double fields store 64-bit floating point numbers.
@@ -335,8 +346,10 @@ pub unsafe extern "C" fn visit_field_double(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Double, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Double, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a boolean field. Boolean fields store true/false values.
@@ -356,8 +369,10 @@ pub unsafe extern "C" fn visit_field_boolean(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Boolean, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Boolean, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a binary field. Binary fields store arbitrary byte arrays.
@@ -377,8 +392,10 @@ pub unsafe extern "C" fn visit_field_binary(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Binary, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Binary, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a date field. Date fields store calendar dates without time information.
@@ -398,8 +415,10 @@ pub unsafe extern "C" fn visit_field_date(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Date, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Date, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a timestamp field. Timestamp fields store date and time with microsecond precision in UTC.
@@ -419,13 +438,15 @@ pub unsafe extern "C" fn visit_field_timestamp(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::Timestamp,
-        nullable,
-        metadata,
-    )
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::Timestamp,
+            nullable,
+            metadata,
+        )
+    })
     .into_extern_result(&allocate_error)
 }
 
@@ -446,13 +467,15 @@ pub unsafe extern "C" fn visit_field_timestamp_ntz(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::TimestampNtz,
-        nullable,
-        metadata,
-    )
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::TimestampNtz,
+            nullable,
+            metadata,
+        )
+    })
     .into_extern_result(&allocate_error)
 }
 
@@ -473,13 +496,15 @@ pub unsafe extern "C" fn visit_field_interval_year_month(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::IntervalYearMonth,
-        nullable,
-        metadata,
-    )
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::IntervalYearMonth,
+            nullable,
+            metadata,
+        )
+    })
     .into_extern_result(&allocate_error)
 }
 
@@ -500,13 +525,15 @@ pub unsafe extern "C" fn visit_field_interval_day_time(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(
-        state,
-        name_str,
-        PrimitiveType::IntervalDayTime,
-        nullable,
-        metadata,
-    )
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(
+            state,
+            name_str,
+            PrimitiveType::IntervalDayTime,
+            nullable,
+            metadata,
+        )
+    })
     .into_extern_result(&allocate_error)
 }
 
@@ -527,8 +554,10 @@ pub unsafe extern "C" fn visit_field_void(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_primitive_impl(state, name_str, PrimitiveType::Void, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_primitive_impl(state, name_str, PrimitiveType::Void, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 /// Visit a geometry field with the given coordinate reference system.
@@ -554,8 +583,10 @@ pub unsafe extern "C" fn visit_field_geometry(
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_geometry_impl(state, name_str, crs, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_geometry_impl(state, name_str, crs, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "geo-type-in-dev")]
@@ -602,8 +633,10 @@ pub unsafe extern "C" fn visit_field_geography(
     let crs = unsafe { TryFromStringSlice::try_from_slice(&crs) };
     let algorithm = unsafe { TryFromStringSlice::try_from_slice(&algorithm) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_geography_impl(state, name_str, crs, algorithm, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_geography_impl(state, name_str, crs, algorithm, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "geo-type-in-dev")]
@@ -652,8 +685,10 @@ pub unsafe extern "C" fn visit_field_decimal(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_decimal_impl(state, name_str, precision, scale, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_decimal_impl(state, name_str, precision, scale, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 fn visit_field_decimal_impl(
@@ -707,9 +742,10 @@ pub unsafe extern "C" fn visit_field_struct(
     let name_str: KernelResult<&str> = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
     let field_ids = unsafe { std::slice::from_raw_parts(field_ids, field_count) };
-
-    visit_field_struct_impl(state, name_str, field_ids, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_struct_impl(state, name_str, field_ids, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 // Helper to create struct DataType from field IDs
@@ -765,8 +801,10 @@ pub unsafe extern "C" fn visit_field_array(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_array_impl(state, name_str, element_type_id, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_array_impl(state, name_str, element_type_id, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 fn visit_field_array_impl(
@@ -813,14 +851,16 @@ pub unsafe extern "C" fn visit_field_map(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_map_impl(
-        state,
-        name_str,
-        key_type_id,
-        value_type_id,
-        nullable,
-        metadata,
-    )
+    crate::panic::catch_panic(|| {
+        visit_field_map_impl(
+            state,
+            name_str,
+            key_type_id,
+            value_type_id,
+            nullable,
+            metadata,
+        )
+    })
     .into_extern_result(&allocate_error)
 }
 
@@ -903,7 +943,7 @@ pub unsafe extern "C" fn visit_field_user_defined(
             "UDT schema construction requires udt-in-dev",
         ))
     };
-    result.into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| result).into_extern_result(&allocate_error)
 }
 
 /// Visit a variant field.
@@ -927,8 +967,10 @@ pub unsafe extern "C" fn visit_field_variant(
 ) -> ExternResult<usize> {
     let name_str = unsafe { TryFromStringSlice::try_from_slice(&name) };
     let metadata = visit_engine_metadata(unsafe { metadata.as_ref() });
-    visit_field_variant_impl(state, name_str, variant_struct_id, nullable, metadata)
-        .into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| {
+        visit_field_variant_impl(state, name_str, variant_struct_id, nullable, metadata)
+    })
+    .into_extern_result(&allocate_error)
 }
 
 fn visit_field_variant_impl(

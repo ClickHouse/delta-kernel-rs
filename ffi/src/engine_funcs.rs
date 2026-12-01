@@ -77,7 +77,7 @@ pub unsafe extern "C" fn read_result_next(
     ),
 ) -> ExternResult<bool> {
     let iter = unsafe { data.as_mut() };
-    read_result_next_impl(iter, engine_context, engine_visitor)
+    crate::panic::catch_panic(|| read_result_next_impl(iter, engine_context, engine_visitor))
         .into_extern_result(iter.engine.error_allocator())
 }
 
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn read_parquet_file(
     let physical_schema = unsafe { physical_schema.clone_as_arc() };
     let path = unsafe { TryFromStringSlice::try_from_slice(&file.path) };
     let res = read_parquet_file_impl(engine.clone(), path, file, physical_schema);
-    res.into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn read_parquet_file_impl(
@@ -172,7 +172,7 @@ pub unsafe extern "C" fn new_expression_evaluator(
     let output_type: DataType = output_type.as_ref().clone().into();
     let expression = Arc::new(expression.clone());
     let res = new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type);
-    res.into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn new_expression_evaluator_impl(
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn evaluate_expression(
     let batch = unsafe { batch.as_mut() };
     let evaluator = unsafe { evaluator.clone_as_arc() };
     let res = evaluate_expression_impl(batch, evaluator.as_ref());
-    res.into_extern_result(&engine.as_ref())
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn evaluate_expression_impl(

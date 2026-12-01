@@ -51,7 +51,6 @@ use handle::Handle;
 extern crate self as delta_kernel_ffi;
 
 mod alloc_stats;
-#[cfg_attr(not(test), expect(dead_code))]
 mod panic;
 
 pub mod column_default;
@@ -481,7 +480,8 @@ pub unsafe extern "C" fn allocate_kernel_string(
     kernel_str: KernelStringSlice,
     error_fn: AllocateErrorFn,
 ) -> ExternResult<Handle<ExclusiveRustString>> {
-    allocate_kernel_string_impl(kernel_str).into_extern_result(&error_fn)
+    crate::panic::catch_panic(|| allocate_kernel_string_impl(kernel_str))
+        .into_extern_result(&error_fn)
 }
 
 fn allocate_kernel_string_impl(
@@ -882,7 +882,8 @@ pub unsafe extern "C" fn get_engine_builder(
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    get_engine_builder_impl(url, allocate_error).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| get_engine_builder_impl(url, allocate_error))
+        .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -933,9 +934,10 @@ pub unsafe extern "C" fn builder_with_option(
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let mut builder = unsafe { builder.into_inner() };
     let allocate_fn = builder.allocate_fn;
-    builder_with_option_impl(&mut builder, key, value)
-        .map(|_| builder.into())
-        .into_extern_result(&allocate_fn)
+    crate::panic::catch_panic(|| {
+        builder_with_option_impl(&mut builder, key, value).map(|_| builder.into())
+    })
+    .into_extern_result(&allocate_fn)
 }
 #[cfg(feature = "default-engine-base")]
 fn builder_with_option_impl(
@@ -1036,9 +1038,11 @@ pub unsafe extern "C" fn builder_with_rest_object_store(
 ) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
     let mut builder = unsafe { builder.into_inner() };
     let allocate_fn = builder.allocate_fn;
-    builder_with_rest_object_store_impl(&mut builder, endpoint_config, callback, context)
-        .map(|_| builder.into())
-        .into_extern_result(&allocate_fn)
+    crate::panic::catch_panic(|| {
+        builder_with_rest_object_store_impl(&mut builder, endpoint_config, callback, context)
+            .map(|_| builder.into())
+    })
+    .into_extern_result(&allocate_fn)
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -1075,15 +1079,18 @@ pub unsafe extern "C" fn builder_build(
     builder: Handle<ExclusiveEngineBuilder>,
 ) -> ExternResult<Handle<SharedExternEngine>> {
     let builder_box = unsafe { builder.into_inner() };
-    get_default_engine_impl(
-        builder_box.url,
-        builder_box.options,
-        builder_box.object_store_backend,
-        builder_box.multithreaded_executor_config,
-        builder_box.io_config,
-        builder_box.allocate_fn,
-    )
-    .into_extern_result(&builder_box.allocate_fn)
+    let allocate_fn = builder_box.allocate_fn;
+    crate::panic::catch_panic(|| {
+        get_default_engine_impl(
+            builder_box.url,
+            builder_box.options,
+            builder_box.object_store_backend,
+            builder_box.multithreaded_executor_config,
+            builder_box.io_config,
+            builder_box.allocate_fn,
+        )
+    })
+    .into_extern_result(&allocate_fn)
 }
 
 /// # Safety
@@ -1096,7 +1103,8 @@ pub unsafe extern "C" fn get_default_engine(
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<SharedExternEngine>> {
     let url = unsafe { unwrap_and_parse_path_as_url(path) };
-    get_default_default_engine_impl(url, allocate_error).into_extern_result(&allocate_error)
+    crate::panic::catch_panic(|| get_default_default_engine_impl(url, allocate_error))
+        .into_extern_result(&allocate_error)
 }
 
 // get the default version of the default engine :)
@@ -1381,7 +1389,8 @@ pub unsafe extern "C" fn get_snapshot_builder(
         Ok(url) => FfiSnapshotBuilderSource::TableRoot(url),
         Err(e) => return KernelResult::Err(e).into_extern_result(&engine_ref),
     };
-    make_snapshot_builder(source, engine_arc).into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| make_snapshot_builder(source, engine_arc))
+        .into_extern_result(&engine_ref)
 }
 
 /// Get a builder for incrementally updating an existing snapshot.
@@ -1402,10 +1411,12 @@ pub unsafe extern "C" fn get_snapshot_builder_from(
     let engine_ref = unsafe { engine.as_ref() };
     let engine_arc = unsafe { engine.clone_as_arc() };
     let snapshot_arc = unsafe { prev_snapshot.clone_as_arc() };
-    make_snapshot_builder(
-        FfiSnapshotBuilderSource::ExistingSnapshot(snapshot_arc),
-        engine_arc,
-    )
+    crate::panic::catch_panic(|| {
+        make_snapshot_builder(
+            FfiSnapshotBuilderSource::ExistingSnapshot(snapshot_arc),
+            engine_arc,
+        )
+    })
     .into_extern_result(&engine_ref)
 }
 
@@ -1469,9 +1480,10 @@ pub unsafe extern "C" fn snapshot_builder_with_log_tail(
     let mut builder = unsafe { builder.into_inner() };
     let engine_arc = builder.engine.clone();
     let engine_ref = engine_arc.as_ref();
-    snapshot_builder_with_log_tail_impl(&mut builder, log_tail)
-        .map(|_| builder.into())
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        snapshot_builder_with_log_tail_impl(&mut builder, log_tail).map(|_| builder.into())
+    })
+    .into_extern_result(&engine_ref)
 }
 
 unsafe fn snapshot_builder_with_log_tail_impl(
@@ -1513,7 +1525,8 @@ pub unsafe extern "C" fn snapshot_builder_build(
     let engine_arc = unsafe { builder.as_mut() }.engine.clone();
     let engine_ref = engine_arc.as_ref();
     let builder_box = unsafe { builder.into_inner() };
-    snapshot_builder_build_impl(*builder_box).into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| snapshot_builder_build_impl(*builder_box))
+        .into_extern_result(&engine_ref)
 }
 
 fn snapshot_builder_build_impl(
@@ -1645,10 +1658,12 @@ pub unsafe extern "C" fn checkpoint_snapshot(
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
     let kernel_spec = spec.map(|s| s.to_kernel());
-    snapshot_ref
-        .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
-        .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        snapshot_ref
+            .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
+            .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
+    })
+    .into_extern_result(&engine_ref)
 }
 
 /// Publish unpublished catalog commits on a catalog-managed snapshot.
@@ -1675,10 +1690,12 @@ pub unsafe extern "C" fn snapshot_publish_with_committer(
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
     let committer = unsafe { committer.into_inner() };
-    snapshot_ref
-        .publish(engine_ref.engine().as_ref(), committer.as_ref())
-        .map(|updated| updated.into())
-        .into_extern_result(&engine_ref)
+    crate::panic::catch_panic(|| {
+        snapshot_ref
+            .publish(engine_ref.engine().as_ref(), committer.as_ref())
+            .map(|updated| updated.into())
+    })
+    .into_extern_result(&engine_ref)
 }
 
 /// Get the version of the specified snapshot
@@ -1711,8 +1728,7 @@ pub unsafe extern "C" fn snapshot_timestamp(
 ) -> ExternResult<i64> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    snapshot
-        .get_timestamp(engine_ref.engine().as_ref())
+    crate::panic::catch_panic(|| snapshot.get_timestamp(engine_ref.engine().as_ref()))
         .into_extern_result(&engine_ref)
 }
 
@@ -1854,12 +1870,14 @@ pub unsafe extern "C" fn get_earliest_commit(
 ) -> ExternResult<Version> {
     let engine_ref = unsafe { engine.as_ref() };
     let log_root = unsafe { unwrap_and_parse_path_as_url(log_root) };
-    get_earliest_commit_impl(
-        engine_ref,
-        log_root,
-        earliest_ratified_commit_version,
-        commit_type,
-    )
+    crate::panic::catch_panic(|| {
+        get_earliest_commit_impl(
+            engine_ref,
+            log_root,
+            earliest_ratified_commit_version,
+            commit_type,
+        )
+    })
     .into_extern_result(&engine_ref)
 }
 
@@ -1918,13 +1936,15 @@ pub unsafe extern "C" fn latest_version_as_of(
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    kernel_latest_version_as_of(
-        snapshot,
-        engine_ref.engine().as_ref(),
-        timestamp,
-        commit_type.into(),
-    )
-    .map(FfiCommitAt::from)
+    crate::panic::catch_panic(|| {
+        kernel_latest_version_as_of(
+            snapshot,
+            engine_ref.engine().as_ref(),
+            timestamp,
+            commit_type.into(),
+        )
+        .map(FfiCommitAt::from)
+    })
     .into_extern_result(&engine_ref)
 }
 
@@ -1948,13 +1968,15 @@ pub unsafe extern "C" fn first_version_after(
 ) -> ExternResult<FfiCommitAt> {
     let engine_ref = unsafe { engine.as_ref() };
     let snapshot = unsafe { snapshot.as_ref() };
-    kernel_first_version_after(
-        snapshot,
-        engine_ref.engine().as_ref(),
-        timestamp,
-        commit_type.into(),
-    )
-    .map(FfiCommitAt::from)
+    crate::panic::catch_panic(|| {
+        kernel_first_version_after(
+            snapshot,
+            engine_ref.engine().as_ref(),
+            timestamp,
+            commit_type.into(),
+        )
+        .map(FfiCommitAt::from)
+    })
     .into_extern_result(&engine_ref)
 }
 
@@ -2646,7 +2668,12 @@ mod tests {
         unsafe {
             let builder = ok_or_panic(get_engine_builder(kernel_string_slice!(path), allocate_err));
             assert_extern_result_error_contains(
-                builder_with_rest_object_store(builder, std::ptr::null(), None, std::ptr::null_mut()),
+                builder_with_rest_object_store(
+                    builder,
+                    std::ptr::null(),
+                    None,
+                    std::ptr::null_mut(),
+                ),
                 FFIKernelError::GenericError,
                 "null CRestEndpointConfig pointer",
             );

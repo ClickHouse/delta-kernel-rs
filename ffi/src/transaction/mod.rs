@@ -584,8 +584,7 @@ mod tests {
         value: KernelStringSlice,
         is_null: bool,
     ) {
-        let collected =
-            unsafe { &mut *(engine_context as *mut Vec<(String, String, bool)>) };
+        let collected = unsafe { &mut *(engine_context as *mut Vec<(String, String, bool)>) };
         let key = unsafe { String::try_from_slice(&key) }.unwrap();
         let value = unsafe { String::try_from_slice(&value) }.unwrap();
         collected.push((key, value, is_null));
@@ -638,15 +637,13 @@ mod tests {
             });
             unsafe { free_update_table_txn(txn) };
             let state = if roundtrip {
-                let encoded = recover_bytes(
-                    ok_or_panic(unsafe {
-                        write_context::write_state_encode(
-                            state.shallow_copy(),
-                            allocate_bytes,
-                            engine.shallow_copy(),
-                        )
-                    }),
-                );
+                let encoded = recover_bytes(ok_or_panic(unsafe {
+                    write_context::write_state_encode(
+                        state.shallow_copy(),
+                        allocate_bytes,
+                        engine.shallow_copy(),
+                    )
+                }));
                 unsafe { write_context::free_write_state(state) };
                 ok_or_panic(unsafe {
                     write_context::write_state_decode(
@@ -658,14 +655,12 @@ mod tests {
                 state
             };
 
-            let stats = recover_column_names(
-                unsafe {
-                    write_context::get_write_state_stats_columns(
-                        state.shallow_copy(),
-                        allocate_column_names,
-                    )
-                },
-            );
+            let stats = recover_column_names(unsafe {
+                write_context::get_write_state_stats_columns(
+                    state.shallow_copy(),
+                    allocate_column_names,
+                )
+            });
             assert!(stats.contains(&vec!["number".to_string()]));
 
             let invalid_partitions = partition_value_map_new();
@@ -808,9 +803,8 @@ mod tests {
                 contexts.push((value, context));
             }
             for (value, context) in contexts {
-                let dir = recover_string(
-                    unsafe { get_write_dir(context.shallow_copy(), allocate_str) },
-                );
+                let dir =
+                    recover_string(unsafe { get_write_dir(context.shallow_copy(), allocate_str) });
                 assert_eq!(dir.ends_with(&format!("part={value}/")), partitioned);
                 let mut collected: Vec<(String, String, bool)> = Vec::new();
                 unsafe {
@@ -917,9 +911,9 @@ mod tests {
             assert_eq!(write_schema_ref.field_at_index(1).unwrap().name, "string");
 
             // The write directory carries the Hive-style partition prefix.
-            let write_dir_str = recover_string(
-                unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) },
-            );
+            let write_dir_str = recover_string(unsafe {
+                get_write_dir(write_context.shallow_copy(), allocate_str)
+            });
             let write_dir_url = Url::parse(&write_dir_str)?;
             assert!(
                 write_dir_url.path().ends_with("part=100/"),
@@ -967,16 +961,14 @@ mod tests {
             // Resolve the relative add.path from the absolute file URL.
             let file_url = write_dir_url.join(file_name)?;
             let file_url_str = file_url.as_str();
-            let add_path = recover_string(
-                ok_or_panic(unsafe {
-                    resolve_file_path(
-                        write_context.shallow_copy(),
-                        kernel_string_slice!(file_url_str),
-                        allocate_str,
-                        engine.shallow_copy(),
-                    )
-                }),
-            );
+            let add_path = recover_string(ok_or_panic(unsafe {
+                resolve_file_path(
+                    write_context.shallow_copy(),
+                    kernel_string_slice!(file_url_str),
+                    allocate_str,
+                    engine.shallow_copy(),
+                )
+            }));
             assert_eq!(add_path, "part=100/my_file.parquet");
 
             // Build the add metadata with the populated partitionValues.
@@ -3643,9 +3635,8 @@ mod tests {
                 engine.shallow_copy(),
             )
         });
-        let write_dir = recover_string(
-            unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) },
-        );
+        let write_dir =
+            recover_string(unsafe { get_write_dir(write_context.shallow_copy(), allocate_str) });
         assert!(write_dir.ends_with("date=2024-01-01/"), "{write_dir}");
         unsafe { free_write_context(write_context) };
 
