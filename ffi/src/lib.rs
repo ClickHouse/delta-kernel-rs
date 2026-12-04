@@ -9,7 +9,7 @@
 use std::default::Default;
 use std::os::raw::{c_char, c_void};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use delta_kernel::actions::{Metadata, Protocol};
 use delta_kernel::schema::Schema;
@@ -58,6 +58,8 @@ pub mod log_path;
 pub mod scan;
 pub mod schema;
 pub mod schema_visitor;
+#[cfg(feature = "default-engine-base")]
+pub mod external_storage;
 
 #[cfg(test)]
 mod ffi_test_utils;
@@ -676,21 +678,14 @@ fn engine_to_handle(
     engine.into()
 }
 
-/// Build the default engine
-///
-/// If `executor_config` is `Some`, uses a multi-threaded executor that owns its runtime. Otherwise,
-/// uses the default single-threaded background executor.
-#[cfg(feature = "default-engine-base")]
-fn get_default_engine_impl(
-    url: Url,
-    options: HashMap<String, String>,
-    executor_config: Option<MultithreadedExecutorConfig>,
-    allocate_error: AllocateErrorFn,
-) -> DeltaResult<Handle<SharedExternEngine>> {
-    use delta_kernel::engine::default::storage::store_from_url_opts;
-    use delta_kernel::engine::default::DefaultEngineBuilder;
 
-    let store = store_from_url_opts(&url, options)?;
+#[cfg(feature = "default-engine-base")]
+fn engine_from_store(
+    store: Arc<dyn delta_kernel::object_store::ObjectStore>,
+    executor_config: Option<MultithreadedExecutorConfig>,
+    allocate_error: AllocateErrorFn
+) -> DeltaResult<Handle<SharedExternEngine>> {
+    use delta_kernel::engine::default::DefaultEngineBuilder;
 
     let engine: Arc<dyn Engine> = if let Some(config) = executor_config {
         let executor = TokioMultiThreadExecutor::new_owned_runtime(
@@ -708,6 +703,25 @@ fn get_default_engine_impl(
 
     Ok(engine_to_handle(engine, allocate_error))
 }
+
+/// Build the default engine
+///
+/// If `executor_config` is `Some`, uses a multi-threaded executor that owns its runtime. Otherwise,
+/// uses the default single-threaded background executor.
+#[cfg(feature = "default-engine-base")]
+fn get_default_engine_impl(
+    url: Url,
+    options: HashMap<String, String>,
+    executor_config: Option<MultithreadedExecutorConfig>,
+    allocate_error: AllocateErrorFn,
+) -> DeltaResult<Handle<SharedExternEngine>> {
+    use delta_kernel::engine::default::storage::store_from_url_opts;
+
+    let store = store_from_url_opts(&url, options)?;
+
+    engine_from_store(store, executor_config, allocate_error)
+}
+
 
 /// # Safety
 ///
