@@ -1,0 +1,778 @@
+//! An [`ObjectStore`] that reads through callbacks of the engine, so that the kernel reads a table
+//! with the I/O stack of the engine instead of its own object store client.
+//!
+//! The engine passes an [`ExternalObjectStorage`] to [`builder_with_external_object_store`]. Only
+//! reading is supported: getting whole objects, ranges, and metadata, and listing. Writes return
+//! [`ObjectStoreError::NotSupported`].
+//!
+//! The callbacks are blocking. The kernel calls them on the blocking thread pool of the tokio
+//! runtime of the engine, concurrently from several threads.
+//!
+//! Paths cross the boundary decoded, as the keys of the objects: the kernel passes keys to the
+//! callbacks, and the engine returns the keys of the listed objects.
+//!
+//! [`builder_with_external_object_store`]: crate::builder_with_external_object_store
+
+use std::fmt;
+use std::os::raw::c_void;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use delta_kernel::object_store::path::Path;
+use delta_kernel::object_store::{
+    self, Attributes, CopyOptions, Error as ObjectStoreError, GetOptions, GetRange, GetResult,
+    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
+};
+use delta_kernel::KernelError;
+use futures::stream::BoxStream;
+use futures::{StreamExt as _, TryStreamExt as _};
+
+use crate::error::{EngineExecError, EngineExecResult, FFIKernelError};
+use crate::{
+    kernel_string_slice, FfiSlice, KernelBytesSlice, KernelStringSlice, TryFromStringSlice,
+};
+
+const STORE: &str = "ExternalObjectStore";
+
+/// The metadata of an object.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalObjectMeta {
+    /// The size of the object in bytes.
+    pub size: u64,
+    /// The time of the last modification of the object, in milliseconds since the Unix epoch.
+    pub last_modified_ms: i64,
+}
+
+/// A listed object.
+#[repr(C)]
+pub struct ExternalObject {
+    /// The key of the object.
+    pub path: KernelStringSlice,
+    /// The metadata of the object.
+    pub meta: ExternalObjectMeta,
+}
+
+/// Appends `data` to `sink`. The bytes are borrowed for the call, which copies them.
+pub type ExternalPushBytesFn = extern "C" fn(sink: *mut c_void, data: KernelBytesSlice);
+
+/// Appends `objects` to `sink`. The objects and their paths are borrowed for the call, which
+/// copies them.
+pub type ExternalPushObjectsFn =
+    extern "C" fn(sink: *mut c_void, objects: FfiSlice<ExternalObject>);
+
+/// Reads the bytes `[offset, min(offset + length, size))` of the object at `path` and pushes them
+/// to `sink` with `push`, in order, in any number of calls. A `length` of 0 reads only the
+/// metadata, and `u64::MAX` reads up to the end of the object.
+///
+/// Writes the metadata of the whole object into `out` on success. A missing object is a failure
+/// with [`FFIKernelError::FileNotFoundError`].
+pub type ExternalReadFn = extern "C" fn(
+    context: *mut c_void,
+    path: KernelStringSlice,
+    offset: u64,
+    length: u64,
+    sink: *mut c_void,
+    push: ExternalPushBytesFn,
+    out: *mut EngineExecResult<ExternalObjectMeta>,
+);
+
+/// Lists the objects under the directory `prefix` recursively and pushes them to `sink` with
+/// `push`, in any order, in any number of calls. When `start_after` is not empty, the objects up to
+/// and including it may be omitted.
+///
+/// Writes `true` into `out` on success.
+pub type ExternalListFn = extern "C" fn(
+    context: *mut c_void,
+    prefix: KernelStringSlice,
+    start_after: KernelStringSlice,
+    sink: *mut c_void,
+    push: ExternalPushObjectsFn,
+    out: *mut EngineExecResult<bool>,
+);
+
+/// The callbacks through which the kernel reads objects, and the context of the engine they take.
+///
+/// The callbacks must be safe to call from any thread concurrently. A sink is valid only during the
+/// call it is passed to: the engine pushes to it from the calling thread and does not keep it.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ExternalObjectStorage {
+    /// The context of the engine, passed to every callback.
+    pub context: *mut c_void,
+    /// Reads an object or its metadata.
+    pub read: ExternalReadFn,
+    /// Lists objects.
+    pub list: ExternalListFn,
+    /// Frees `context`. Called exactly once, from any thread, when the kernel no longer needs the
+    /// storage.
+    pub free_context: extern "C" fn(context: *mut c_void),
+}
+
+/// An [`ObjectStore`] that reads through an [`ExternalObjectStorage`].
+pub(crate) struct ExternalObjectStore {
+    storage: Arc<OwnedStorage>,
+}
+
+impl ExternalObjectStore {
+    /// Takes the ownership of the context of `storage`.
+    pub(crate) fn new(storage: ExternalObjectStorage) -> Self {
+        Self {
+            storage: Arc::new(OwnedStorage(storage)),
+        }
+    }
+
+    fn list_impl(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        let storage = self.storage.clone();
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        futures::stream::once(run_blocking(move || storage.list(prefix, offset)))
+            .map_ok(|objects| futures::stream::iter(objects.into_iter().map(Ok)))
+            .try_flatten()
+            .boxed()
+    }
+}
+
+impl fmt::Debug for ExternalObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{STORE}")
+    }
+}
+
+impl fmt::Display for ExternalObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{STORE}")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ExternalObjectStore {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        let storage = self.storage.clone();
+        let location = location.clone();
+        run_blocking(move || storage.get(location, options)).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.list_impl(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.list_impl(prefix, Some(offset))
+    }
+
+    async fn put_opts(
+        &self,
+        _location: &Path,
+        _payload: PutPayload,
+        _opts: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
+        Err(not_supported("put"))
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _location: &Path,
+        _opts: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        Err(not_supported("multipart upload"))
+    }
+
+    fn delete_stream(
+        &self,
+        _locations: BoxStream<'static, ObjectStoreResult<Path>>,
+    ) -> BoxStream<'static, ObjectStoreResult<Path>> {
+        futures::stream::once(futures::future::ready(Err(not_supported("delete")))).boxed()
+    }
+
+    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
+        Err(not_supported("list_with_delimiter"))
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &Path,
+        _to: &Path,
+        _options: CopyOptions,
+    ) -> ObjectStoreResult<()> {
+        Err(not_supported("copy"))
+    }
+}
+
+/// Owns an [`ExternalObjectStorage`] and frees its context on drop.
+struct OwnedStorage(ExternalObjectStorage);
+
+// SAFETY: the engine guarantees that the callbacks are safe to call from any thread concurrently,
+// and that the context may be freed from any thread.
+unsafe impl Send for OwnedStorage {}
+// SAFETY: see above.
+unsafe impl Sync for OwnedStorage {}
+
+impl Drop for OwnedStorage {
+    fn drop(&mut self) {
+        (self.0.free_context)(self.0.context);
+    }
+}
+
+impl OwnedStorage {
+    fn read(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> ObjectStoreResult<(Vec<u8>, ExternalObjectMeta)> {
+        let mut sink = BytesSink::default();
+        let mut out = EngineExecResult::Uninit;
+        (self.0.read)(
+            self.0.context,
+            kernel_string_slice!(key),
+            offset,
+            length,
+            &mut sink as *mut BytesSink as *mut c_void,
+            push_bytes,
+            &mut out,
+        );
+        let meta = exec_result(out, key, "read")?;
+        if let Some(error) = sink.error {
+            return Err(generic_error(error));
+        }
+        Ok((sink.data, meta))
+    }
+
+    fn get(&self, location: Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        let key = object_key(&location)?;
+        if let Some(range) = &options.range {
+            range.is_valid().map_err(generic_error)?;
+        }
+
+        let (offset, length) = match &options.range {
+            _ if options.head => (0, 0),
+            None => (0, u64::MAX),
+            Some(GetRange::Bounded(range)) => (range.start, range.end - range.start),
+            Some(GetRange::Offset(offset)) => (*offset, u64::MAX),
+            Some(GetRange::Suffix(suffix)) => {
+                let (_, meta) = self.read(&key, 0, 0)?;
+                (meta.size.saturating_sub(*suffix), u64::MAX)
+            }
+        };
+        let (data, external_meta) = self.read(&key, offset, length)?;
+
+        let last_modified = chrono::DateTime::from_timestamp_millis(external_meta.last_modified_ms)
+            .ok_or_else(|| {
+                generic_error(format!(
+                    "invalid modification time {} of `{key}`",
+                    external_meta.last_modified_ms
+                ))
+            })?;
+        let meta = ObjectMeta {
+            location,
+            last_modified,
+            size: external_meta.size,
+            e_tag: None,
+            version: None,
+        };
+        options.check_preconditions(&meta)?;
+
+        if options.head {
+            let size = meta.size;
+            return Ok(object_store::delta_kernel_compat::get_result(
+                GetResultPayload::Stream(Box::pin(futures::stream::empty())),
+                meta,
+                0..size,
+                Attributes::new(),
+            ));
+        }
+
+        let range = match &options.range {
+            Some(range) => range.as_range(meta.size).map_err(generic_error)?,
+            None => 0..meta.size,
+        };
+        if data.len() as u64 != range.end - range.start {
+            return Err(generic_error(format!(
+                "read {} bytes of `{key}` instead of the bytes {range:?} of its {} bytes",
+                data.len(),
+                meta.size
+            )));
+        }
+
+        let data = Bytes::from(data);
+        Ok(object_store::delta_kernel_compat::get_result(
+            GetResultPayload::Stream(Box::pin(futures::stream::once(futures::future::ready(Ok(
+                data,
+            ))))),
+            meta,
+            range,
+            Attributes::new(),
+        ))
+    }
+
+    fn list(
+        &self,
+        prefix: Option<Path>,
+        offset: Option<Path>,
+    ) -> ObjectStoreResult<Vec<ObjectMeta>> {
+        let prefix_key = prefix
+            .as_ref()
+            .map(object_key)
+            .transpose()?
+            .unwrap_or_default();
+        let start_after = offset
+            .as_ref()
+            .map(object_key)
+            .transpose()?
+            .unwrap_or_default();
+
+        let mut sink = ObjectsSink::default();
+        let mut out = EngineExecResult::Uninit;
+        (self.0.list)(
+            self.0.context,
+            kernel_string_slice!(prefix_key),
+            kernel_string_slice!(start_after),
+            &mut sink as *mut ObjectsSink as *mut c_void,
+            push_objects,
+            &mut out,
+        );
+        exec_result(out, &prefix_key, "list")?;
+        if let Some(error) = sink.error {
+            return Err(generic_error(error));
+        }
+
+        let mut objects = sink.objects;
+        if let Some(offset) = &offset {
+            objects.retain(|object| &object.location > offset);
+        }
+        objects.sort_by(|a, b| a.location.cmp(&b.location));
+        Ok(objects)
+    }
+}
+
+#[derive(Default)]
+struct BytesSink {
+    data: Vec<u8>,
+    error: Option<KernelError>,
+}
+
+#[derive(Default)]
+struct ObjectsSink {
+    objects: Vec<ObjectMeta>,
+    error: Option<KernelError>,
+}
+
+extern "C" fn push_bytes(sink: *mut c_void, data: KernelBytesSlice) {
+    // SAFETY: `sink` is the `BytesSink` that `OwnedStorage::read` passes to the callback, which
+    // pushes from the calling thread during the call.
+    let sink = unsafe { &mut *(sink as *mut BytesSink) };
+    if sink.error.is_some() {
+        return;
+    }
+    // SAFETY: the engine passes a valid slice, borrowed for this call.
+    match unsafe { data.try_as_slice() } {
+        Ok(data) => sink.data.extend_from_slice(data),
+        Err(error) => sink.error = Some(error),
+    }
+}
+
+extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>) {
+    // SAFETY: `sink` is the `ObjectsSink` that `OwnedStorage::list` passes to the callback, which
+    // pushes from the calling thread during the call.
+    let sink = unsafe { &mut *(sink as *mut ObjectsSink) };
+    if sink.error.is_some() {
+        return;
+    }
+    // SAFETY: the engine passes a valid slice, borrowed for this call.
+    let result = unsafe { objects.try_as_slice() }.and_then(|objects| {
+        objects
+            .iter()
+            .map(|object| object_meta(object))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    match result {
+        Ok(objects) => sink.objects.extend(objects),
+        Err(error) => sink.error = Some(error),
+    }
+}
+
+fn object_meta(object: &ExternalObject) -> Result<ObjectMeta, KernelError> {
+    // SAFETY: the path of a pushed object is borrowed for the push.
+    let path: &str = unsafe { TryFromStringSlice::try_from_slice(&object.path) }?;
+    let last_modified = chrono::DateTime::from_timestamp_millis(object.meta.last_modified_ms)
+        .ok_or_else(|| {
+            KernelError::generic(format!(
+                "invalid modification time {} of `{path}`",
+                object.meta.last_modified_ms
+            ))
+        })?;
+    Ok(ObjectMeta {
+        location: Path::from(path),
+        last_modified,
+        size: object.meta.size,
+        e_tag: None,
+        version: None,
+    })
+}
+
+fn exec_result<T>(out: EngineExecResult<T>, key: &str, operation: &str) -> ObjectStoreResult<T> {
+    match out {
+        EngineExecResult::Success(value) => Ok(value),
+        EngineExecResult::Failure(error) => Err(engine_error(error, key)),
+        EngineExecResult::Uninit => Err(generic_error(format!(
+            "the engine returned from the {operation} of `{key}` without writing the result"
+        ))),
+    }
+}
+
+fn engine_error(error: EngineExecError, key: &str) -> ObjectStoreError {
+    let not_found = error.etype == FFIKernelError::FileNotFoundError;
+    let error = KernelError::from(error);
+    if not_found {
+        ObjectStoreError::NotFound {
+            path: key.to_string(),
+            source: Box::new(error),
+        }
+    } else {
+        generic_error(error)
+    }
+}
+
+/// The key of the object at `location`: the path with its parts percent-decoded.
+fn object_key(location: &Path) -> ObjectStoreResult<String> {
+    percent_encoding::percent_decode_str(location.as_ref())
+        .decode_utf8()
+        .map(|key| key.into_owned())
+        .map_err(generic_error)
+}
+
+async fn run_blocking<T, F>(f: F) -> ObjectStoreResult<T>
+where
+    F: FnOnce() -> ObjectStoreResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime.spawn_blocking(f).await.map_err(generic_error)?,
+        Err(_) => f(),
+    }
+}
+
+fn generic_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> ObjectStoreError {
+    ObjectStoreError::Generic {
+        store: STORE,
+        source: source.into(),
+    }
+}
+
+fn not_supported(operation: &str) -> ObjectStoreError {
+    ObjectStoreError::NotSupported {
+        source: format!("{STORE} does not support {operation}").into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use delta_kernel::object_store::ObjectStoreExt as _;
+    use delta_kernel::snapshot::Snapshot;
+    use delta_kernel_default_engine::DefaultEngineBuilder;
+    use url::Url;
+
+    use super::*;
+    use crate::ffi_test_utils::{allocate_err, ok_or_panic};
+    use crate::handle::Handle;
+    use crate::{
+        builder_build, builder_with_external_object_store, free_engine, get_engine_builder,
+        kernel_bytes_slice,
+    };
+
+    struct Directory {
+        root: PathBuf,
+        freed: Arc<AtomicUsize>,
+    }
+
+    fn directory(context: *mut c_void) -> &'static Directory {
+        unsafe { &*(context as *const Directory) }
+    }
+
+    fn failure<T>(etype: FFIKernelError, message: &str) -> EngineExecResult<T> {
+        EngineExecResult::Failure(EngineExecError {
+            etype,
+            message: Handle::from(Box::new(message.to_string())),
+        })
+    }
+
+    extern "C" fn read(
+        context: *mut c_void,
+        path: KernelStringSlice,
+        offset: u64,
+        length: u64,
+        sink: *mut c_void,
+        push: ExternalPushBytesFn,
+        out: *mut EngineExecResult<ExternalObjectMeta>,
+    ) {
+        let path: &str = unsafe { TryFromStringSlice::try_from_slice(&path) }.unwrap();
+        let file = directory(context).root.join(path);
+        let result = match std::fs::read(&file) {
+            Ok(data) => {
+                let start = (offset as usize).min(data.len());
+                let end = (start as u64).saturating_add(length).min(data.len() as u64) as usize;
+                let chunk = &data[start..end];
+                for part in chunk.chunks(3) {
+                    push(sink, kernel_bytes_slice!(part));
+                }
+                EngineExecResult::Success(ExternalObjectMeta {
+                    size: data.len() as u64,
+                    last_modified_ms: 1_000,
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                failure(FFIKernelError::FileNotFoundError, &error.to_string())
+            }
+            Err(error) => failure(FFIKernelError::IOErrorError, &error.to_string()),
+        };
+        unsafe { *out = result };
+    }
+
+    fn list_directory(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, u64)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                list_directory(root, &path, out);
+            } else {
+                let key = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                out.push((key, std::fs::metadata(&path).unwrap().len()));
+            }
+        }
+    }
+
+    extern "C" fn list(
+        context: *mut c_void,
+        prefix: KernelStringSlice,
+        _start_after: KernelStringSlice,
+        sink: *mut c_void,
+        push: ExternalPushObjectsFn,
+        out: *mut EngineExecResult<bool>,
+    ) {
+        let prefix: &str = unsafe { TryFromStringSlice::try_from_slice(&prefix) }.unwrap();
+        let root = &directory(context).root;
+        let mut files = Vec::new();
+        list_directory(root, &root.join(prefix), &mut files);
+        let objects: Vec<_> = files
+            .iter()
+            .map(|(key, size)| ExternalObject {
+                path: kernel_string_slice!(key),
+                meta: ExternalObjectMeta {
+                    size: *size,
+                    last_modified_ms: 1_000,
+                },
+            })
+            .collect();
+        for page in objects.chunks(2) {
+            push(sink, unsafe { FfiSlice::new_unsafe(page) });
+        }
+        unsafe { *out = EngineExecResult::Success(true) };
+    }
+
+    extern "C" fn free_context(context: *mut c_void) {
+        let directory = unsafe { Box::from_raw(context as *mut Directory) };
+        directory.freed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn storage(root: PathBuf, freed: Arc<AtomicUsize>) -> ExternalObjectStorage {
+        ExternalObjectStorage {
+            context: Box::into_raw(Box::new(Directory { root, freed })) as *mut c_void,
+            read,
+            list,
+            free_context,
+        }
+    }
+
+    fn test_store() -> (tempfile::TempDir, ExternalObjectStore, Arc<AtomicUsize>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("table/_delta_log")).unwrap();
+        for (name, content) in [
+            ("table/_delta_log/00000000000000000000.json", "zero"),
+            ("table/_delta_log/00000000000000000001.json", "one"),
+            ("table/_delta_log/00000000000000000002.json", "two"),
+            ("table/a b#c.parquet", "0123456789"),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let store = ExternalObjectStore::new(storage(dir.path().to_path_buf(), freed.clone()));
+        (dir, store, freed)
+    }
+
+    #[tokio::test]
+    async fn get_reads_whole_objects_ranges_and_metadata() {
+        let (_dir, store, _freed) = test_store();
+        let path = Path::from("table/a b#c.parquet");
+
+        let whole = store.get(&path).await.unwrap();
+        assert_eq!(whole.meta.size, 10);
+        assert_eq!(whole.bytes().await.unwrap(), Bytes::from("0123456789"));
+
+        assert_eq!(
+            store.get_range(&path, 2..5).await.unwrap(),
+            Bytes::from("234")
+        );
+
+        let suffix = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    range: Some(GetRange::Suffix(3)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.range, 7..10);
+        assert_eq!(suffix.bytes().await.unwrap(), Bytes::from("789"));
+
+        let meta = store.head(&path).await.unwrap();
+        assert_eq!(meta.size, 10);
+        assert_eq!(meta.last_modified.timestamp_millis(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn get_of_missing_object_is_not_found() {
+        let (_dir, store, _freed) = test_store();
+        let error = store
+            .get(&Path::from("table/missing.json"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ObjectStoreError::NotFound { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_with_offset_is_sorted_and_exclusive() {
+        let (_dir, store, _freed) = test_store();
+        let prefix = Path::from("table/_delta_log");
+        let offset = Path::from("table/_delta_log/00000000000000000000.json");
+        let listed: Vec<_> = store
+            .list_with_offset(Some(&prefix), &offset)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                "table/_delta_log/00000000000000000001.json",
+                "table/_delta_log/00000000000000000002.json",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn put_is_not_supported() {
+        let (_dir, store, _freed) = test_store();
+        let error = store
+            .put(&Path::from("table/new.json"), Bytes::from("x").into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ObjectStoreError::NotSupported { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn drop_frees_context_once() {
+        let (_dir, store, freed) = test_store();
+        assert_eq!(freed.load(Ordering::SeqCst), 0);
+        drop(store);
+        assert_eq!(freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn engine_reads_table_through_external_storage() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let table =
+            std::fs::canonicalize(PathBuf::from("../kernel/tests/data/table-with-dv-small"))
+                .unwrap();
+        {
+            let store: Arc<dyn ObjectStore> = Arc::new(ExternalObjectStore::new(storage(
+                PathBuf::from("/"),
+                freed.clone(),
+            )));
+            let engine = DefaultEngineBuilder::new(store).build();
+            let url = Url::from_directory_path(&table).unwrap();
+            let snapshot = Snapshot::builder_for(url).build(&engine).unwrap();
+            assert_eq!(snapshot.version(), 1);
+            let files: usize = snapshot
+                .scan_builder()
+                .build()
+                .unwrap()
+                .scan_metadata(&engine)
+                .unwrap()
+                .map(|metadata| {
+                    let metadata = metadata.unwrap();
+                    metadata
+                        .scan_files
+                        .selection_vector()
+                        .iter()
+                        .filter(|s| **s)
+                        .count()
+                })
+                .sum();
+            assert_eq!(files, 1);
+        }
+        assert_eq!(freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn builder_takes_storage_and_engine_frees_it() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let location = "file:///tmp/";
+        let storage = storage(PathBuf::from("/"), freed.clone());
+        unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(location),
+                allocate_err,
+            ));
+            let builder = ok_or_panic(builder_with_external_object_store(builder, &storage));
+            let engine = ok_or_panic(builder_build(builder));
+            assert_eq!(freed.load(Ordering::SeqCst), 0);
+            free_engine(engine);
+        }
+        assert_eq!(freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn builder_rejects_null_storage() {
+        let location = "file:///tmp/";
+        unsafe {
+            let builder = ok_or_panic(get_engine_builder(
+                kernel_string_slice!(location),
+                allocate_err,
+            ));
+            let result = builder_with_external_object_store(builder, std::ptr::null());
+            assert!(matches!(result, crate::ExternResult::Err(_)));
+            if let crate::ExternResult::Err(error) = result {
+                crate::ffi_test_utils::recover_error(error);
+            }
+        }
+    }
+}
