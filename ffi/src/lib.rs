@@ -65,6 +65,8 @@ pub mod engine_data;
 pub mod engine_funcs;
 pub mod error;
 #[cfg(feature = "default-engine-base")]
+pub mod external_object_store;
+#[cfg(feature = "default-engine-base")]
 pub mod rest_engine;
 #[cfg(feature = "default-engine-base")]
 pub mod table_changes;
@@ -816,6 +818,8 @@ pub(crate) enum ObjectStoreBackend {
     UrlScheme,
     /// REST file API; configured via [`builder_with_rest_object_store`].
     Rest(Box<rest_engine::RestBuilderState>),
+    /// Callbacks of the engine; configured via [`builder_with_external_object_store`].
+    External(external_object_store::ExternalObjectStore),
 }
 
 /// A builder that allows setting options on the `Engine` before actually building it.
@@ -1065,6 +1069,51 @@ fn builder_with_rest_object_store_impl(
     Ok(())
 }
 
+/// Select an object store that reads through callbacks of the engine. See
+/// [`external_object_store`] for the contract of the callbacks. The engine built from the builder
+/// supports only reading the table.
+///
+/// The builder takes the ownership of `storage.context` unconditionally, and frees it with
+/// `storage.free_context` when the builder or the engine built from it is dropped.
+///
+/// # Errors
+///
+/// Returns an error if `storage` is null.
+///
+/// # Safety
+///
+/// Caller must pass a valid builder handle and a non-null `storage` whose callbacks are valid for
+/// the lifetime of the engine. The builder is consumed unconditionally and must not be used or
+/// freed after this call. On error, the builder is dropped.
+#[cfg(feature = "default-engine-base")]
+#[no_mangle]
+pub unsafe extern "C" fn builder_with_external_object_store(
+    builder: Handle<ExclusiveEngineBuilder>,
+    storage: *const external_object_store::ExternalObjectStorage,
+) -> ExternResult<Handle<ExclusiveEngineBuilder>> {
+    let mut builder = unsafe { builder.into_inner() };
+    let allocate_fn = builder.allocate_fn;
+    // SAFETY: caller guarantees a valid `storage` for the duration of the call when non-null.
+    let storage = unsafe { storage.as_ref() }.map(|storage| {
+        external_object_store::ExternalObjectStore::new(
+            external_object_store::ExternalObjectStorage {
+                context: storage.context,
+                read: storage.read,
+                list: storage.list,
+                free_context: storage.free_context,
+            },
+        )
+    });
+    crate::panic::catch_panic(|| {
+        let storage = storage.ok_or_else(|| {
+            delta_kernel::KernelError::generic("null ExternalObjectStorage pointer")
+        })?;
+        builder.object_store_backend = ObjectStoreBackend::External(storage);
+        Ok(builder.into())
+    })
+    .into_extern_result(&allocate_fn)
+}
+
 /// Consume the builder and return a default engine. The builder is consumed regardless of the
 /// result and must not be used or freed after this call.
 ///
@@ -1158,6 +1207,7 @@ fn get_default_engine_impl(
         ObjectStoreBackend::Rest(rest) => {
             rest_engine::build_rest_object_store(&url, &options, rest.as_ref())?
         }
+        ObjectStoreBackend::External(store) => Arc::new(store),
     };
     build_engine_from_store(store, executor_config, io_config, allocate_error)
 }
