@@ -12,7 +12,9 @@ use crate::action_reconciliation::{
     ActionReconciliationIteratorState, DEFAULT_RETENTION_SECS,
 };
 use crate::actions::{Add, Metadata, Protocol, Remove};
-use crate::arrow::array::{create_array, Array, AsArray, RecordBatch, StructArray};
+use crate::arrow::array::{
+    create_array, Array, AsArray, Int64Array, MapArray, RecordBatch, StructArray,
+};
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::checkpoint::{
     create_last_checkpoint_data, CheckpointWriter, LastCheckpointHintStats,
@@ -25,11 +27,12 @@ use crate::log_replay::HasSelectionVector;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::object_store::ObjectStoreExt as _;
-use crate::schema::{DataType as KernelDataType, StructField, StructType};
+use crate::schema::{schema_ref, DataType as KernelDataType, StructField};
 use crate::table_features::TableFeature;
 use crate::transaction::create_table::create_table;
-use crate::utils::test_utils::Action;
-use crate::{DeltaResult, FileMeta, LogPath, Snapshot};
+use crate::transaction::UpdateTableOperation;
+use crate::unit_test_utils::Action;
+use crate::{FileMeta, KernelResult, LogPath, Snapshot};
 
 #[rstest::rstest]
 #[case::default_retention(
@@ -41,7 +44,7 @@ use crate::{DeltaResult, FileMeta, LogPath, Snapshot};
 fn test_deleted_file_retention_timestamp(
     #[case] retention: Option<Duration>,
     #[case] expected_timestamp: i64,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let reference_time_secs = 10_000;
     let reference_time = Duration::from_secs(reference_time_secs);
 
@@ -51,8 +54,32 @@ fn test_deleted_file_retention_timestamp(
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::equal_sizes(100, 100, true)]
+#[case::writer_reported_less(100, 200, false)]
+#[case::writer_reported_more(200, 100, false)]
+fn test_verify_written_size(
+    #[case] written_size: u64,
+    #[case] observed_size: u64,
+    #[case] expect_ok: bool,
+) {
+    let path = Url::parse("memory:///_delta_log/00000000000000000001.checkpoint.parquet").unwrap();
+    let result = super::verify_written_size(&path, written_size, observed_size);
+    if expect_ok {
+        assert!(
+            result.is_ok(),
+            "expected Ok for equal sizes, got {result:?}"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(crate::KernelError::Generic(_))),
+            "expected KernelError::Generic for size mismatch, got {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn test_create_checkpoint_metadata_batch() -> DeltaResult<()> {
+async fn test_create_checkpoint_metadata_batch() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -70,7 +97,8 @@ async fn test_create_checkpoint_metadata_batch() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let snapshot_version = snapshot.version();
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // Use V2 schema for the checkpoint metadata batch
     let checkpoint_batch =
@@ -100,6 +128,29 @@ async fn test_create_checkpoint_metadata_batch() -> DeltaResult<()> {
     // Verify we have one row
     assert_eq!(record_batch.num_rows(), 1);
 
+    // Verify the checkpointMetadata action carries the expected tags and version
+    let checkpoint_metadata = record_batch
+        .column_by_name("checkpointMetadata")
+        .expect("Schema should have checkpointMetadata field")
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .expect("checkpointMetadata must be a struct");
+    let tags = checkpoint_metadata
+        .column_by_name("tags")
+        .expect("checkpointMetadata must carry a tags field");
+    assert!(
+        tags.as_any().downcast_ref::<MapArray>().is_some(),
+        "tags must be a map"
+    );
+    assert!(tags.is_null(0), "tags should be written null");
+    let version = checkpoint_metadata
+        .column_by_name("version")
+        .expect("checkpointMetadata must carry a version field")
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("version must be an int64");
+    assert_eq!(version.value(0), snapshot_version as i64);
+
     // Verify action counts
     assert_eq!(checkpoint_batch.actions_count, 1);
     assert_eq!(checkpoint_batch.add_actions_count, 0);
@@ -108,7 +159,7 @@ async fn test_create_checkpoint_metadata_batch() -> DeltaResult<()> {
 }
 
 #[test]
-fn test_create_last_checkpoint_data() -> DeltaResult<()> {
+fn test_create_last_checkpoint_data() -> KernelResult<()> {
     let version = 10;
     let total_actions_counter = 100;
     let add_actions_counter = 75;
@@ -172,7 +223,7 @@ pub(super) async fn write_commit_to_store(
     store: &Arc<InMemory>,
     actions: Vec<Action>,
     version: u64,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let json_lines: Vec<String> = actions
         .into_iter()
         .map(|action| serde_json::to_string(&action).expect("action to string"))
@@ -210,10 +261,7 @@ fn create_metadata_action_with_config(configuration: HashMap<String, String>) ->
         Metadata::try_new(
             Some("test-table".into()),
             None,
-            Arc::new(StructType::new_unchecked([StructField::nullable(
-                "value",
-                KernelDataType::INTEGER,
-            )])),
+            schema_ref! { nullable "value": INTEGER },
             vec![],
             0,
             configuration,
@@ -254,7 +302,7 @@ fn try_finalize_checkpoint(
     engine: &dyn crate::Engine,
     metadata: &FileMeta,
     data_iter: ActionReconciliationIterator,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let state = data_iter.state();
     drop(data_iter);
     let state = Arc::into_inner(state).expect("no other Arc references");
@@ -273,7 +321,7 @@ async fn assert_last_checkpoint_contents(
     expected_size: u64,
     expected_num_add_files: u64,
     expected_size_in_bytes: u64,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let last_checkpoint_data = read_last_checkpoint_file(store).await?;
     let expected_data = json!({
         "version": expected_version,
@@ -286,7 +334,7 @@ async fn assert_last_checkpoint_contents(
 }
 
 /// Reads the `_last_checkpoint` file from storage
-async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> DeltaResult<Value> {
+async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value> {
     let path = Path::from("_delta_log/_last_checkpoint");
     let data = store.get(&path).await?;
     let byte_data = data.bytes().await?;
@@ -297,7 +345,7 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> DeltaResult<Value> 
 /// - A table that does not support v2Checkpoint
 /// - No version specified (latest version is used)
 #[tokio::test]
-async fn test_v1_checkpoint_latest_version_by_default() -> DeltaResult<()> {
+async fn test_v1_checkpoint_latest_version_by_default() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -331,7 +379,7 @@ async fn test_v1_checkpoint_latest_version_by_default() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // Verify the checkpoint file path is the latest version by default.
     assert_eq!(
@@ -375,7 +423,7 @@ async fn test_v1_checkpoint_latest_version_by_default() -> DeltaResult<()> {
 /// - A table that does not support v2Checkpoint
 /// - A specific version specified (version 0)
 #[tokio::test]
-async fn test_v1_checkpoint_specific_version() -> DeltaResult<()> {
+async fn test_v1_checkpoint_specific_version() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -404,7 +452,7 @@ async fn test_v1_checkpoint_specific_version() -> DeltaResult<()> {
     let snapshot = Snapshot::builder_for(table_root)
         .at_version(0)
         .build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // Verify the checkpoint file path is the specified version.
     assert_eq!(
@@ -440,7 +488,7 @@ async fn test_v1_checkpoint_specific_version() -> DeltaResult<()> {
 }
 
 #[tokio::test]
-async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> DeltaResult<()> {
+async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -456,7 +504,7 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
     let snapshot = Snapshot::builder_for(table_root)
         .at_version(0)
         .build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
     let data_iter = writer.checkpoint_data(&engine)?;
 
     /* The returned data iterator has batches that we do not consume */
@@ -478,7 +526,7 @@ async fn test_finalize_errors_if_checkpoint_data_iterator_is_not_exhausted() -> 
 }
 
 #[test]
-fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> DeltaResult<()> {
+fn test_last_checkpoint_hint_stats_with_nonzero_num_sidecars() -> KernelResult<()> {
     let state = ActionReconciliationIteratorState::new_exhausted(5, 2);
     let stats = LastCheckpointHintStats::from_reconciliation_state(state, 100, 3)?;
     assert_eq!(stats.num_actions, 8); // 5 reconciled + 3 sidecar actions
@@ -530,7 +578,7 @@ fn test_last_checkpoint_hint_stats_rejects_invalid_input(
 /// - A table that does supports v2Checkpoint
 /// - No version specified (latest version is used)
 #[tokio::test]
-async fn test_v2_checkpoint_supported_table() -> DeltaResult<()> {
+async fn test_v2_checkpoint_supported_table() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -559,7 +607,7 @@ async fn test_v2_checkpoint_supported_table() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // Verify the checkpoint file path is the latest version by default.
     assert_eq!(
@@ -605,7 +653,7 @@ async fn test_v2_checkpoint_supported_table() -> DeltaResult<()> {
 }
 
 #[tokio::test]
-async fn test_no_checkpoint_on_unpublished_snapshot() -> DeltaResult<()> {
+async fn test_no_checkpoint_on_unpublished_snapshot() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -648,8 +696,8 @@ async fn test_no_checkpoint_on_unpublished_snapshot() -> DeltaResult<()> {
         .build(&engine)?;
 
     assert!(matches!(
-        snapshot.create_checkpoint_writer().unwrap_err(),
-        crate::Error::Generic(e) if e == "Log segment is not published"
+        snapshot.create_checkpoint_writer(&engine).unwrap_err(),
+        crate::KernelError::UnpublishedVersion(1)
     ));
     Ok(())
 }
@@ -668,7 +716,7 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint() -> DeltaResult<()> {
+async fn test_snapshot_checkpoint() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -765,7 +813,7 @@ async fn test_snapshot_checkpoint() -> DeltaResult<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_preserves_domain_metadata() -> DeltaResult<()> {
+async fn test_checkpoint_preserves_domain_metadata() -> KernelResult<()> {
     // ===== Setup =====
     let tmp_dir = tempdir().unwrap();
     let table_path = tmp_dir.path();
@@ -804,12 +852,13 @@ async fn test_checkpoint_preserves_domain_metadata() -> DeltaResult<()> {
     // ===== Create Engine =====
     let engine = SyncEngine::new();
 
-    let commit_domain_metadata = |domain: &str, value: &str| -> DeltaResult<()> {
+    let commit_domain_metadata = |domain: &str, value: &str| -> KernelResult<()> {
         let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
-        let txn = snapshot.transaction(Box::new(FileSystemCommitter::new()), &engine)?;
-        let result = txn
-            .with_domain_metadata(domain.to_string(), value.to_string())
-            .commit(&engine)?;
+        let txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_domain_metadata(domain, value)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let result = txn.commit(&engine)?;
         assert!(result.is_committed());
         Ok(())
     };
@@ -838,7 +887,91 @@ async fn test_checkpoint_preserves_domain_metadata() -> DeltaResult<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer() -> DeltaResult<()>
+async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> KernelResult<()> {
+    // ===== Setup =====
+    let tmp_dir = tempdir().unwrap();
+    let table_path = tmp_dir.path();
+    let table_url = Url::from_directory_path(table_path).unwrap();
+    std::fs::create_dir_all(table_path.join("_delta_log")).unwrap();
+
+    // ===== Create Table with domainMetadata feature =====
+    let commit0 = [
+        json!({
+            "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": ["domainMetadata"]
+            }
+        }),
+        json!({
+            "metaData": {
+                "id": "test-table-id",
+                "format": { "provider": "parquet", "options": {} },
+                "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"value\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}",
+                "partitionColumns": [],
+                "configuration": {},
+                "createdTime": 1587968585495i64
+            }
+        }),
+    ]
+    .map(|j| j.to_string())
+    .join("\n");
+    std::fs::write(
+        table_path.join("_delta_log/00000000000000000000.json"),
+        commit0,
+    )
+    .unwrap();
+
+    // ===== Create Engine =====
+    // Use SyncEngine::new() (not new_with_store(LocalFileSystem::new())) so the engine builds
+    // per-URL LocalFileSystem instances rooted at the URL's drive. The bare
+    // LocalFileSystem::new() rejects absolute Windows paths via file:// URLs.
+    let engine = SyncEngine::new();
+
+    // ===== Commit domain metadata for "foo" =====
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    let txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_domain_metadata("foo", "bar")
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let result = txn.commit(&engine)?;
+    assert!(result.is_committed());
+
+    // Verify domain exists before removal
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    assert_eq!(
+        snapshot.get_domain_metadata("foo", &engine)?,
+        Some("bar".to_string())
+    );
+
+    // ===== Remove domain metadata for "foo" (tombstone) =====
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    let result = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_domain_metadata_removed("foo")
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?;
+    assert!(result.is_committed());
+
+    // Verify domain is gone before checkpoint
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    assert_eq!(snapshot.get_domain_metadata("foo", &engine)?, None);
+
+    // ===== Write checkpoint =====
+    snapshot.checkpoint(&engine, None)?;
+
+    // ===== Verify tombstoned domain is NOT present after loading from checkpoint =====
+    let snapshot = Snapshot::builder_for(table_url)
+        .at_version(snapshot.version())
+        .build(&engine)?;
+    assert_eq!(snapshot.get_domain_metadata("foo", &engine)?, None);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer() -> KernelResult<()>
 {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -846,11 +979,9 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     let table_root = Url::parse("memory:///")?;
     let _ = create_table(
         table_root.as_str(),
-        Arc::new(StructType::new_unchecked([StructField::nullable(
-            "value",
-            KernelDataType::INTEGER,
-        )])),
+        schema_ref! { nullable "value": INTEGER },
         "test",
+        true,
     )
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
@@ -863,7 +994,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         actions_to_string(vec![TestAction::Add("file1.parquet".to_string())]),
     )
     .await
-    .map_err(|err| crate::Error::generic(err.to_string()))?;
+    .map_err(|err| crate::KernelError::generic(err.to_string()))?;
 
     // Version 2
     add_commit(
@@ -873,7 +1004,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         actions_to_string(vec![TestAction::Add("file2.parquet".to_string())]),
     )
     .await
-    .map_err(|err| crate::Error::generic(err.to_string()))?;
+    .map_err(|err| crate::KernelError::generic(err.to_string()))?;
 
     // Checkpoint at version 2
     let snapshot_v2 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
@@ -884,7 +1015,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         .get("sizeInBytes")
         .and_then(Value::as_u64)
         .ok_or_else(|| {
-            crate::Error::generic("missing or invalid sizeInBytes in _last_checkpoint")
+            crate::KernelError::generic("missing or invalid sizeInBytes in _last_checkpoint")
         })?;
     assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
 
@@ -895,8 +1026,6 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     snapshot_v1.checkpoint(&engine, None)?;
     assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await
 }
-
-// TODO: Add test that checkpoint does not contain tombstoned domain metadata.
 
 /// Helper to create metadata action with specific stats settings
 fn create_metadata_with_stats_config(
@@ -930,12 +1059,11 @@ pub(super) fn create_metadata_with_stats_config_and_partitions(
         Metadata::try_new(
             Some("test-table".into()),
             None,
-            StructType::new_unchecked([
-                StructField::nullable("id", KernelDataType::LONG),
-                StructField::nullable("name", KernelDataType::STRING),
-                StructField::nullable("category", KernelDataType::STRING),
-            ])
-            .into(),
+            schema_ref! {
+                nullable "id": LONG,
+                nullable "name": STRING,
+                nullable "category": STRING,
+            },
             partition_columns,
             0,
             config,
@@ -950,7 +1078,7 @@ fn verify_checkpoint_schema(
     schema: &Schema,
     expect_stats: bool,
     expect_stats_parsed: bool,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     verify_checkpoint_schema_with_partitions(schema, expect_stats, expect_stats_parsed, false)
 }
 
@@ -960,7 +1088,7 @@ fn verify_checkpoint_schema_with_partitions(
     expect_stats: bool,
     expect_stats_parsed: bool,
     expect_partition_values_parsed: bool,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let add_field = schema
         .field_with_name("add")
         .expect("schema should have 'add' field");
@@ -1006,7 +1134,7 @@ async fn test_stats_config_round_trip(
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
     #[values(true, false)] struct2: bool,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
     let table_root = Url::parse("memory:///")?;
@@ -1046,7 +1174,7 @@ async fn test_stats_config_round_trip(
     // The add action for file1.parquet comes from checkpoint 1, so the COALESCE
     // expressions must recover stats across format changes.
     let snapshot2 = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer2 = snapshot2.create_checkpoint_writer()?;
+    let writer2 = snapshot2.create_checkpoint_writer(&engine)?;
     let mut result2 = writer2.checkpoint_data(&engine)?;
 
     // Verify checkpoint 2 schema matches new settings
@@ -1073,7 +1201,7 @@ async fn test_stats_config_round_trip_partitioned(
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
     #[values(true, false)] struct2: bool,
-) -> DeltaResult<()> {
+) -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
     let table_root = Url::parse("memory:///")?;
@@ -1124,7 +1252,7 @@ async fn test_stats_config_round_trip_partitioned(
 
     // Build snapshot that reads from checkpoint 1 + commit 2
     let snapshot2 = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer2 = snapshot2.create_checkpoint_writer()?;
+    let writer2 = snapshot2.create_checkpoint_writer(&engine)?;
     let result2 = writer2.checkpoint_data(&engine)?;
 
     // Collect all checkpoint batches
@@ -1185,7 +1313,7 @@ async fn test_stats_config_round_trip_partitioned(
 // NullCountStatsTransform), but the stats_parsed data from the old checkpoint lacks it,
 // causing an Arrow schema mismatch in the COALESCE expression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_with_varchar_metadata_on_field() -> DeltaResult<()> {
+async fn test_checkpoint_with_varchar_metadata_on_field() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -1195,10 +1323,10 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> DeltaResult<()> {
     ]);
 
     // Version 0: schema WITHOUT __CHAR_VARCHAR_TYPE_STRING + add with stats
-    let schema_v0 = Arc::new(StructType::new_unchecked([
-        StructField::nullable("id", KernelDataType::LONG),
-        StructField::nullable("name", KernelDataType::STRING),
-    ]));
+    let schema_v0 = schema_ref! {
+        nullable "id": LONG,
+        nullable "name": STRING,
+    };
     write_commit_to_store(
         &store,
         vec![
@@ -1234,13 +1362,13 @@ async fn test_checkpoint_with_varchar_metadata_on_field() -> DeltaResult<()> {
         .checkpoint(&engine, None)?;
 
     // Version 1: new metadata WITH __CHAR_VARCHAR_TYPE_STRING on the "name" field
-    let schema_v1 = Arc::new(StructType::new_unchecked([
-        StructField::nullable("id", KernelDataType::LONG),
-        StructField::nullable("name", KernelDataType::STRING).with_metadata([(
-            "__CHAR_VARCHAR_TYPE_STRING",
-            crate::schema::MetadataValue::String("varchar(255)".to_string()),
-        )]),
-    ]));
+    let schema_v1 = schema_ref! {
+        nullable "id": LONG,
+        (StructField::nullable("name", KernelDataType::STRING).with_metadata([(
+                "__CHAR_VARCHAR_TYPE_STRING",
+                crate::schema::MetadataValue::String("varchar(255)".to_string()),
+            )])),
+    };
     write_commit_to_store(
         &store,
         vec![Action::Metadata(

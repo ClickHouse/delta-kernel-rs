@@ -3,21 +3,23 @@
 //! This module provides:
 //! - Read-side: Mode detection and schema validation
 //! - Write-side: Schema transformation for assigning IDs and physical names
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
+use tracing::debug;
 use uuid::Uuid;
 
 use super::TableFeature;
 use crate::actions::Protocol;
 use crate::schema::{
-    ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations, MapType,
-    MetadataValue, Schema, StructField, StructType,
+    ArrayType, ColumnMetadataKey, ColumnName, DataType, ExistingColumnMappingAnnotations,
+    MakePhysical, MapType, MetadataValue, Schema, StructField, StructType,
 };
 use crate::table_properties::{TableProperties, COLUMN_MAPPING_MODE};
 use crate::transforms::{transform_output_type, SchemaTransform};
-use crate::{DeltaResult, Error};
+use crate::{KernelError, KernelResult};
 
 /// Modes of column mapping a table can be in
 #[derive(Debug, EnumString, Serialize, Deserialize, Copy, Clone, PartialEq, Eq)]
@@ -43,14 +45,14 @@ pub(crate) const MAX_COLUMN_MAPPING_ID: i64 = i32::MAX as i64;
 /// `0..=`[`MAX_COLUMN_MAPPING_ID`]. Out-of-range ids (negative or above `i32::MAX`) are rejected
 /// with a single canonical message naming the offending value and the protocol bound. Callers
 /// that want to add context (e.g. the offending field name or table-property name) wrap with
-/// `.map_err(|e| Error::schema(format!("Field '{name}': {e}")))?` -- matching the kernel
+/// `.map_err(|e| KernelError::schema(format!("Field '{name}': {e}")))?` -- matching the kernel
 /// convention used by sibling validators in `schema/validation.rs`.
-pub(crate) fn validate_column_mapping_id(id: i64) -> DeltaResult<()> {
+pub(crate) fn validate_column_mapping_id(id: i64) -> KernelResult<()> {
     if (0..=MAX_COLUMN_MAPPING_ID).contains(&id) {
         return Ok(());
     }
     let key = ColumnMetadataKey::ColumnMappingId.as_ref();
-    Err(Error::schema(format!(
+    Err(KernelError::schema(format!(
         "Invalid column mapping id {id}: the Delta protocol restricts \
          `{key}` to a 32-bit non-negative integer (max {MAX_COLUMN_MAPPING_ID}).",
     )))
@@ -74,39 +76,67 @@ pub(crate) fn column_mapping_mode(
     }
 }
 
-/// When column mapping mode is enabled, verify that each field in the schema is annotated with a
-/// physical name and field_id, and that no two fields share the same `delta.columnMapping.id`
-/// value. When not enabled, verifies that no fields are annotated.
-pub fn validate_schema_column_mapping(schema: &Schema, mode: ColumnMappingMode) -> DeltaResult<()> {
-    let mut validator = ValidateColumnMappings {
-        mode,
-        path: vec![],
-        seen: SeenColumnMappingAnnotations::default(),
-    };
-    validator.transform_struct(schema)
+/// Validates `delta.columnMapping.id` and `delta.columnMapping.physicalName` annotations across
+/// every field in `schema`. Aligns with delta-spark's validation logic.
+///
+/// When `mode` is [`ColumnMappingMode::Id`] or [`ColumnMappingMode::Name`]: each field must
+/// carry both annotations, no two fields may share a `delta.columnMapping.id`, and no two
+/// fields may share a *full physical column path*. Two fields may share the same leaf
+/// `physicalName` if they live at different physical column paths.
+///
+/// When `mode` is [`ColumnMappingMode::None`]: verifies no field carries either annotation.
+///
+/// Examples for physical name validation:
+/// Rejected (two siblings share `delta.columnMapping.physicalName="x"`):
+/// ```json
+/// {"type":"struct","fields":[
+///   {"name":"a","type":"long","nullable":true,
+///    "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"x"}},
+///   {"name":"b","type":"long","nullable":true,
+///    "metadata":{"delta.columnMapping.id":2,"delta.columnMapping.physicalName":"x"}}
+/// ]}
+/// ```
+///
+/// Accepted (same `delta.columnMapping.physicalName="x"` at different physical column paths):
+/// ```json
+/// {"type":"struct","fields":[
+///   {"name":"a","type":"long","nullable":true,
+///    "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"x"}},
+///   {"name":"nested","nullable":true,
+///    "metadata":{"delta.columnMapping.id":2,"delta.columnMapping.physicalName":"nested"},
+///    "type":{"type":"struct","fields":[
+///      {"name":"a","type":"long","nullable":true,
+///       "metadata":{"delta.columnMapping.id":3,"delta.columnMapping.physicalName":"x"}}
+///   ]}}
+/// ]}
+/// ```
+pub fn validate_schema_column_mapping(
+    schema: &Schema,
+    mode: ColumnMappingMode,
+) -> KernelResult<()> {
+    MakePhysical::validate_schema_column_mapping(mode, schema)
 }
 
-/// Tracks `delta.columnMapping.id` and `delta.columnMapping.physicalName` values that have
-/// already been claimed during a single schema walk, so duplicates can be rejected at the
-/// first collision (with both offending field names in the error) rather than letting the
-/// duplicate slip through to a downstream parquet read where field ids resolve ambiguously.
+/// How to treat a stale `delta.columnMapping.*` annotation found on a field while column mapping
+/// is disabled ([`ColumnMappingMode::None`]).
 ///
-/// Both maps key the duplicate value to the first field name that claimed it, so the error
-/// can name *both* fields. Tracking physical names addresses delta-spark parity (their
-/// `checkColumnIdAndPhysicalNameAssignments` rejects both kinds of collision) and matches the
-/// PROTOCOL.md "globally unique identifier" requirement for `physicalName` -- duplicate
-/// physical names would break parquet column resolution under `ColumnMappingMode::Name`.
-#[derive(Default, Debug)]
-pub(crate) struct SeenColumnMappingAnnotations<'a> {
-    /// `delta.columnMapping.id` -> first field name that claimed it.
-    pub ids: HashMap<i64, &'a str>,
-    /// `delta.columnMapping.physicalName` -> first field name that claimed it.
-    pub physical_names: HashMap<&'a str, &'a str>,
+/// A table can carry residual annotations while mapping is off. They are inert -- physical names
+/// resolve to logical names -- so reads tolerate them (matching delta-spark, which ignores them in
+/// `NoMapping` mode). CREATE / ALTER strip the annotations a write newly introduces (so kernel
+/// never *originates* a table in that shape), but leave residual ones already on the table in
+/// place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaleAnnotationPolicy {
+    /// Ignore a stale annotation and resolve the field by its logical name.
+    Ignore,
+    /// Reject a stale annotation with a schema error.
+    Reject,
 }
 
 /// Validates a field's column mapping annotations and extracts the physical name and column
-/// mapping id. If `seen` is provided, also checks for duplicate column mapping IDs and
-/// duplicate `physicalName` values across the schema walk.
+/// mapping id. If `seen_ids` is provided, also checks that this field's
+/// `delta.columnMapping.id` is globally unique. If `current_field_siblings` is provided, also
+/// checks that this field's `delta.columnMapping.physicalName` is unique among its siblings.
 ///
 /// Metadata columns are not subject to column mapping and must not carry column mapping
 /// annotations. Returns the logical field name and `None` for such fields.
@@ -115,18 +145,71 @@ pub(crate) struct SeenColumnMappingAnnotations<'a> {
 /// `delta.columnMapping.physicalName` (string) and `delta.columnMapping.id` (number) annotation.
 /// Returns the physical name and `Some(id)`.
 ///
-/// When disabled (`None`), neither annotation should be present. Returns the logical field name
-/// and `None`. In `None` mode no dedup is performed (the returned "physical name" is just the
-/// logical field name and is only schema-unique within its parent struct, not globally).
+/// When disabled (`None`), a stale annotation is handled per `stale_policy`:
+/// [`StaleAnnotationPolicy::Ignore`] resolves the field by its logical name (returning the logical
+/// name and `None`), while [`StaleAnnotationPolicy::Reject`] errors. Either way, in `None` mode no
+/// dedup is performed (the returned "physical name" is just the logical field name and is only
+/// schema-unique within its parent struct, not globally).
 ///
-/// `path` identifies the field in error messages (e.g. `&["a", "b"]` renders as `a.b`).
+/// # Parameters
+///
+/// - `field`: The field to validate.
+/// - `mode`: Column mapping mode.
+/// - `stale_policy`: In `None` mode, whether to ignore or reject a stale `delta.columnMapping.*`
+///   annotation. Unused when mapping is enabled.
+/// - `parent_field_logical_path`: The field's parent path, used to render full paths in error
+///   messages (e.g. parent `&["a", "b"]` and field `c` renders as `a.b.c`).
+/// - `seen_ids`: Global map of `delta.columnMapping.id` -> first claimer logical name. `None` skips
+///   the ID-dedup check.
+/// - `current_field_siblings`: Map of `delta.columnMapping.physicalName` -> first claimer logical
+///   name *for the current field's siblings only*. `None` skips the sibling-dedup check.
+///
+/// # Errors
+///
+/// - The field is a metadata column carrying any CM annotation.
+/// - CM is enabled but `delta.columnMapping.physicalName` is missing or non-string.
+/// - CM is enabled but `delta.columnMapping.id` is missing or non-numeric.
+/// - CM is disabled, `stale_policy` is [`StaleAnnotationPolicy::Reject`], and either annotation is
+///   present.
+/// - `seen_ids` is provided and the current field's `delta.columnMapping.id` is already in the map.
+///   Example rejection (two fields share `delta.columnMapping.id=1`):
+///
+///   ```json
+///   {"type":"struct","fields":[
+///     {"name":"a","type":"long","nullable":true,
+///      "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"col-a"}},
+///     {"name":"b","type":"long","nullable":true,
+///      "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"col-b"}}
+///   ]}
+///   ```
+/// - `current_field_siblings` is provided and the current field's
+///   `delta.columnMapping.physicalName` is already claimed by a sibling. Example rejection (two
+///   siblings share `delta.columnMapping.physicalName="x"`):
+///
+///   ```json
+///   {"type":"struct","fields":[
+///     {"name":"a","type":"long","nullable":true,
+///      "metadata":{"delta.columnMapping.id":1,"delta.columnMapping.physicalName":"x"}},
+///     {"name":"b","type":"long","nullable":true,
+///      "metadata":{"delta.columnMapping.id":2,"delta.columnMapping.physicalName":"x"}}
+///   ]}
+///   ```
 pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
     field: &'a StructField,
     mode: ColumnMappingMode,
-    path: &[&str],
-    seen: Option<&mut SeenColumnMappingAnnotations<'a>>,
-) -> DeltaResult<(&'a str, Option<i64>)> {
-    let field_path = || ColumnName::new(path.iter().copied());
+    stale_policy: StaleAnnotationPolicy,
+    parent_field_logical_path: &[&'a str],
+    seen_ids: Option<&mut HashMap<i64, &'a str>>,
+    current_field_siblings: Option<&mut HashMap<&'a str, &'a str>>,
+) -> KernelResult<(&'a str, Option<i64>)> {
+    let logical_field_path = || {
+        ColumnName::new(
+            parent_field_logical_path
+                .iter()
+                .copied()
+                .chain([field.name().as_str()]),
+        )
+    };
     let physical_name_meta = field
         .metadata
         .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref());
@@ -136,7 +219,7 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
 
     if field.is_metadata_column() {
         if physical_name_meta.is_some() || id_meta.is_some() {
-            return Err(Error::internal_error(format!(
+            return Err(KernelError::internal_error(format!(
                 "Metadata column '{}' must not have column mapping annotations",
                 field.name()
             )));
@@ -149,23 +232,26 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
         (ColumnMappingMode::None, None) => field.name(),
         (ColumnMappingMode::Name | ColumnMappingMode::Id, Some(MetadataValue::String(s))) => s,
         (ColumnMappingMode::Name | ColumnMappingMode::Id, Some(_)) => {
-            return Err(Error::schema(format!(
+            return Err(KernelError::schema(format!(
                 "The {annotation} annotation on field '{}' must be a string",
-                field_path(),
+                logical_field_path(),
             )));
         }
         (ColumnMappingMode::Name | ColumnMappingMode::Id, None) => {
-            return Err(Error::schema(format!(
+            return Err(KernelError::schema(format!(
                 "Column mapping is enabled but field '{}' lacks the {annotation} annotation",
-                field_path(),
+                logical_field_path(),
             )));
         }
-        (ColumnMappingMode::None, Some(_)) => {
-            return Err(Error::schema(format!(
-                "Column mapping is not enabled but field '{}' is annotated with {annotation}",
-                field_path(),
-            )));
-        }
+        (ColumnMappingMode::None, Some(_)) => match stale_policy {
+            StaleAnnotationPolicy::Ignore => field.name(),
+            StaleAnnotationPolicy::Reject => {
+                return Err(KernelError::schema(format!(
+                    "Column mapping is not enabled but field '{}' is annotated with {annotation}",
+                    logical_field_path(),
+                )));
+            }
+        },
     };
 
     let annotation = ColumnMetadataKey::ColumnMappingId.as_ref();
@@ -175,102 +261,58 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
             Some(*n)
         }
         (ColumnMappingMode::Name | ColumnMappingMode::Id, Some(_)) => {
-            return Err(Error::schema(format!(
+            return Err(KernelError::schema(format!(
                 "The {annotation} annotation on field '{}' must be a number",
-                field_path(),
+                logical_field_path(),
             )));
         }
         (ColumnMappingMode::Name | ColumnMappingMode::Id, None) => {
-            return Err(Error::schema(format!(
+            return Err(KernelError::schema(format!(
                 "Column mapping is enabled but field '{}' lacks the {annotation} annotation",
-                field_path(),
+                logical_field_path(),
             )));
         }
-        (ColumnMappingMode::None, Some(_)) => {
-            return Err(Error::schema(format!(
-                "Column mapping is not enabled but field '{}' is annotated with {annotation}",
-                field_path(),
-            )));
-        }
+        (ColumnMappingMode::None, Some(_)) => match stale_policy {
+            StaleAnnotationPolicy::Ignore => None,
+            StaleAnnotationPolicy::Reject => {
+                return Err(KernelError::schema(format!(
+                    "Column mapping is not enabled but field '{}' is annotated with {annotation}",
+                    logical_field_path(),
+                )));
+            }
+        },
     };
 
     // CM-disabled mode synthesizes `physical_name = field.name()`, which only has to be unique
     // within its parent struct, not globally -- so dedup is gated on CM being enabled. ID dedup
     // additionally requires `Some(id)` because `id` is `None` outside CM-enabled mode.
     if mode != ColumnMappingMode::None {
-        if let Some(seen) = seen {
-            if let Some(id) = id {
-                seen.ids.insert(id, field.name()).map_or(Ok(()), |prev| {
-                    Err(Error::schema(format!(
-                        "Duplicate column mapping ID {id} assigned to both '{prev}' and '{}'",
-                        field.name()
-                    )))
-                })?;
-            }
-            seen.physical_names
-                .insert(physical_name, field.name())
+        if let (Some(id), Some(seen_ids)) = (id, seen_ids) {
+            seen_ids.insert(id, field.name()).map_or(Ok(()), |prev| {
+                Err(KernelError::schema(format!(
+                    "Duplicate column mapping ID {id} assigned to both '{prev}' and '{}'",
+                    field.name()
+                )))
+            })?;
+        }
+        // Dedup `physicalName` among siblings. Two distinct columns with the same full
+        // physical path must diverge at some ancestor struct, where two siblings share
+        // the same `physicalName`.
+        if let Some(siblings) = current_field_siblings {
+            siblings
+                .insert(physical_name.as_str(), field.name().as_str())
                 .map_or(Ok(()), |prev| {
-                    Err(Error::schema(format!(
+                    Err(KernelError::schema(format!(
                         "Duplicate `delta.columnMapping.physicalName` '{physical_name}' \
-                         assigned to both '{prev}' and '{}'",
-                        field.name(),
+                         assigned to both '{}' and '{}'",
+                        ColumnName::new(parent_field_logical_path.iter().copied().chain([prev])),
+                        logical_field_path(),
                     )))
                 })?;
         }
     }
 
     Ok((physical_name, id))
-}
-
-struct ValidateColumnMappings<'a> {
-    mode: ColumnMappingMode,
-    path: Vec<&'a str>,
-    /// CM ids and physical names already claimed during the walk, with the first claimer.
-    seen: SeenColumnMappingAnnotations<'a>,
-}
-
-impl<'a> ValidateColumnMappings<'a> {
-    fn transform_inner<V>(&mut self, field_name: &'a str, validate: V) -> DeltaResult<()>
-    where
-        V: FnOnce(&mut Self) -> DeltaResult<()>,
-    {
-        self.path.push(field_name);
-        let result = validate(self);
-        self.path.pop();
-        result
-    }
-}
-
-impl<'a> SchemaTransform<'a> for ValidateColumnMappings<'a> {
-    transform_output_type!(|'a, T| DeltaResult<()>);
-
-    // Override array element and map key/value for better error messages
-    fn transform_array_element(&mut self, etype: &'a DataType) -> DeltaResult<()> {
-        self.transform_inner("<array element>", |this| this.transform(etype))
-    }
-    fn transform_map_key(&mut self, ktype: &'a DataType) -> DeltaResult<()> {
-        self.transform_inner("<map key>", |this| this.transform(ktype))
-    }
-    fn transform_map_value(&mut self, vtype: &'a DataType) -> DeltaResult<()> {
-        self.transform_inner("<map value>", |this| this.transform(vtype))
-    }
-    fn transform_struct_field(&mut self, field: &'a StructField) -> DeltaResult<()> {
-        self.transform_inner(field.name(), |this| {
-            validate_and_extract_column_mapping_annotations(
-                field,
-                this.mode,
-                &this.path,
-                Some(&mut this.seen),
-            )?;
-            this.recurse_into_struct_field(field)
-        })
-    }
-    fn transform_variant(&mut self, _stype: &'a StructType) -> DeltaResult<()> {
-        // don't recurse into variant's fields, as they are not expected to have column mapping
-        // annotations
-        // TODO: this changes with icebergcompat right? see issue#1125 for icebergcompat.
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -285,10 +327,10 @@ impl<'a> SchemaTransform<'a> for ValidateColumnMappings<'a> {
 /// Returns `ColumnMappingMode::None` if the property is not set.
 pub(crate) fn get_column_mapping_mode_from_properties(
     properties: &HashMap<String, String>,
-) -> DeltaResult<ColumnMappingMode> {
+) -> KernelResult<ColumnMappingMode> {
     match properties.get(COLUMN_MAPPING_MODE) {
         Some(mode_str) => mode_str.parse::<ColumnMappingMode>().map_err(|_| {
-            Error::generic(format!(
+            KernelError::generic(format!(
                 "Invalid column mapping mode '{mode_str}'. Must be one of: none, name, id"
             ))
         }),
@@ -370,18 +412,19 @@ pub(crate) fn get_column_mapping_mode_from_properties(
 ///   "delta.columnMapping.physicalName": "<pname>"
 /// }
 /// ```
+#[delta_kernel_derive::internal_api]
 pub(crate) fn assign_column_mapping_metadata(
     schema: &StructType,
     max_id: &mut i64,
     assign_nested_field_ids: bool,
-) -> DeltaResult<StructType> {
+) -> KernelResult<StructType> {
     // Assign CM id + physical name to every StructField (top-level and nested).
     // `delta.columnMapping.nested.ids` is assigned later separately, this is to
     // align with delta-spark's behavior.
     let new_fields: Vec<StructField> = schema
         .fields()
         .map(|field| try_assign_flat_column_mapping_info(field, max_id))
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<KernelResult<Vec<_>>>()?;
     let with_flat_cm_info = StructType::try_new(new_fields)?;
     if !assign_nested_field_ids {
         return Ok(with_flat_cm_info);
@@ -406,9 +449,9 @@ type NestedFieldIds = serde_json::Map<String, serde_json::Value>;
 /// quintillion) is over four billion times the protocol-permitted maximum and points at a bug
 /// in the connector's id allocator rather than legitimate id exhaustion. The error message
 /// reflects that diagnosis.
-fn next_column_mapping_id(max_id: &mut i64) -> DeltaResult<i64> {
+fn next_column_mapping_id(max_id: &mut i64) -> KernelResult<i64> {
     let next = max_id.checked_add(1).ok_or_else(|| {
-        Error::generic(format!(
+        KernelError::generic(format!(
             "Cannot allocate column mapping id: `max_id + 1` overflows `i64` \
              (max_id={current}). The Delta protocol caps `delta.columnMapping.id` at a \
              32-bit non-negative integer; fix the upstream id allocator producing \
@@ -417,7 +460,7 @@ fn next_column_mapping_id(max_id: &mut i64) -> DeltaResult<i64> {
         ))
     })?;
     if next > MAX_COLUMN_MAPPING_ID {
-        return Err(Error::generic(format!(
+        return Err(KernelError::generic(format!(
             "Cannot allocate column mapping id {next}: exceeds the Delta protocol's 32-bit \
              non-negative maximum ({MAX_COLUMN_MAPPING_ID}). A preserved \
              `delta.columnMapping.id` is at the protocol cap; lower the largest preserved \
@@ -451,13 +494,13 @@ fn next_column_mapping_id(max_id: &mut i64) -> DeltaResult<i64> {
 pub(crate) fn try_assign_flat_column_mapping_info(
     field: &StructField,
     max_id: &mut i64,
-) -> DeltaResult<StructField> {
+) -> KernelResult<StructField> {
     for key in [
         ColumnMetadataKey::ColumnMappingNestedIds,
         ColumnMetadataKey::ParquetFieldNestedIds,
     ] {
         if field.get_config_value(&key).is_some() {
-            return Err(Error::generic(format!(
+            return Err(KernelError::generic(format!(
                 "Field '{}' has pre-populated `{}` metadata; this annotation is \
                  kernel-managed and must not be supplied on input fields.",
                 field.name,
@@ -520,33 +563,35 @@ pub(crate) fn try_assign_flat_column_mapping_info(
 fn flat_cm_info_for_nested_data_type(
     data_type: &DataType,
     max_id: &mut i64,
-) -> DeltaResult<DataType> {
+) -> KernelResult<DataType> {
     match data_type {
         DataType::Struct(inner) => {
             let new_inner = assign_column_mapping_metadata(
                 inner, max_id, /* assign_nested_field_ids */ false,
             )?;
-            Ok(DataType::Struct(Box::new(new_inner)))
+            Ok(DataType::from(new_inner))
         }
         DataType::Array(array_type) => {
             let new_element_type =
                 flat_cm_info_for_nested_data_type(array_type.element_type(), max_id)?;
-            Ok(DataType::Array(Box::new(ArrayType::new(
+            Ok(DataType::from(ArrayType::new(
                 new_element_type,
                 array_type.contains_null(),
-            ))))
+            )))
         }
         DataType::Map(map_type) => {
             let new_key_type = flat_cm_info_for_nested_data_type(map_type.key_type(), max_id)?;
             let new_value_type = flat_cm_info_for_nested_data_type(map_type.value_type(), max_id)?;
-            Ok(DataType::Map(Box::new(MapType::new(
+            Ok(DataType::from(MapType::new(
                 new_key_type,
                 new_value_type,
                 map_type.value_contains_null(),
-            ))))
+            )))
         }
         // Primitive and Variant types don't contain nested struct fields - return as-is
         DataType::Primitive(_) | DataType::Variant(_) => Ok(data_type.clone()),
+        #[cfg(feature = "udt-in-dev")]
+        DataType::UserDefined(_) => Ok(data_type.clone()),
     }
 }
 
@@ -567,27 +612,25 @@ fn flat_cm_info_for_nested_data_type(
 ///   "<phys>.value":       4
 /// }
 /// ```
-fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> DeltaResult<StructType> {
+fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<StructType> {
     fn walk(
         data_type: &DataType,
         max_id: &mut i64,
         path: &str,
         nested_ids: &mut NestedFieldIds,
-    ) -> DeltaResult<DataType> {
+    ) -> KernelResult<DataType> {
         match data_type {
-            DataType::Struct(inner) => Ok(DataType::Struct(Box::new(assign_nested_cm_ids(
-                inner, max_id,
-            )?))),
+            DataType::Struct(inner) => Ok(DataType::from(assign_nested_cm_ids(inner, max_id)?)),
             DataType::Array(array_type) => {
                 let element_path = format!("{path}.element");
                 *max_id += 1;
                 nested_ids.insert(element_path.clone(), serde_json::Value::from(*max_id));
                 let new_element =
                     walk(array_type.element_type(), max_id, &element_path, nested_ids)?;
-                Ok(DataType::Array(Box::new(ArrayType::new(
+                Ok(DataType::from(ArrayType::new(
                     new_element,
                     array_type.contains_null(),
-                ))))
+                )))
             }
             DataType::Map(map_type) => {
                 let key_path = format!("{path}.key");
@@ -598,13 +641,15 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> DeltaResult<St
                 *max_id += 1;
                 nested_ids.insert(value_path.clone(), serde_json::Value::from(*max_id));
                 let new_value = walk(map_type.value_type(), max_id, &value_path, nested_ids)?;
-                Ok(DataType::Map(Box::new(MapType::new(
+                Ok(DataType::from(MapType::new(
                     new_key,
                     new_value,
                     map_type.value_contains_null(),
-                ))))
+                )))
             }
             DataType::Primitive(_) | DataType::Variant(_) => Ok(data_type.clone()),
+            #[cfg(feature = "udt-in-dev")]
+            DataType::UserDefined(_) => Ok(data_type.clone()),
         }
     }
 
@@ -621,18 +666,18 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> DeltaResult<St
             }
             Ok(new_field)
         })
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<KernelResult<Vec<_>>>()?;
     StructType::try_new(new_fields)
 }
 
 // Get the physical name for a field. Error if the field is missing the physical name annotation.
-fn expect_physical_name(field: &StructField) -> DeltaResult<String> {
+fn expect_physical_name(field: &StructField) -> KernelResult<String> {
     match field
         .metadata
         .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
     {
         Some(MetadataValue::String(s)) => Ok(s.clone()),
-        _ => Err(Error::internal_error(format!(
+        _ => Err(KernelError::internal_error(format!(
             "Expect field '{}' to have a physical name annotation",
             field.name,
         ))),
@@ -652,6 +697,7 @@ fn insert_nested_field_ids_metadata(field: &mut StructField, ids: NestedFieldIds
 /// Returns the largest column mapping id found anywhere in `schema`. This includes both
 /// per-field `delta.columnMapping.id` annotations and the nested ids in
 /// `delta.columnMapping.nested.ids` metadata.
+#[delta_kernel_derive::internal_api]
 pub(crate) fn find_max_column_id_in_schema(schema: &StructType) -> Option<i64> {
     let mut visitor = MaxColumnId(None);
     visitor.transform_struct(schema);
@@ -695,6 +741,104 @@ impl<'a> SchemaTransform<'a> for MaxColumnId {
     }
 }
 
+/// The field-metadata keys that are meaningful only when column mapping is enabled. The detector
+/// [`schema_has_column_mapping_metadata`] and the stripper [`drop_column_mapping_metadata`] both
+/// key off this exact set, matching the `COLUMN_MAPPING_METADATA_KEYS` delta-spark strips and
+/// detects together.
+const COLUMN_MAPPING_METADATA_KEYS: &[ColumnMetadataKey] = &[
+    ColumnMetadataKey::ColumnMappingId,
+    ColumnMetadataKey::ColumnMappingPhysicalName,
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldId,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+];
+
+/// Returns whether any field in `schema` (recursively) carries any [`COLUMN_MAPPING_METADATA_KEYS`]
+/// annotation. Detection is by key presence (not value type), so a malformed annotation still
+/// counts -- the detector and [`drop_column_mapping_metadata`] must agree on what "carries column
+/// mapping metadata" means, else a write could strip a field the detector deemed clean (or persist
+/// one it missed).
+pub(crate) fn schema_has_column_mapping_metadata(schema: &StructType) -> bool {
+    struct HasCmMetadata(bool);
+    impl<'a> SchemaTransform<'a> for HasCmMetadata {
+        transform_output_type!(|'a, T| ());
+        fn transform_struct_field(&mut self, field: &'a StructField) {
+            // Once a match is found the answer can't change, so skip the per-field key scan (and
+            // recursion) for the rest of the walk. The `SchemaTransform` trait has no early-exit
+            // hook, so nodes are still visited; this just short-circuits the work at each.
+            if self.0 {
+                return;
+            }
+            if COLUMN_MAPPING_METADATA_KEYS
+                .iter()
+                .any(|key| field.metadata.contains_key(key.as_ref()))
+            {
+                self.0 = true;
+                return;
+            }
+            self.recurse_into_struct_field(field)
+        }
+    }
+    let mut visitor = HasCmMetadata(false);
+    visitor.transform_struct(schema);
+    visitor.0
+}
+
+/// Strips the stray column-mapping annotations a write introduces into a previously-clean table,
+/// returning `Some(stripped_schema)` when a strip is needed and `None` when `candidate` can be
+/// persisted as-is.
+///
+/// A strip is needed only when `candidate` carries column-mapping annotations that the pre-write
+/// schema did not -- i.e. the write is introducing them into a clean table, so persisting
+/// `candidate` verbatim would originate a self-inconsistent table. When the pre-write schema
+/// already carried residual annotations they are left in place (matching delta-spark, which strips
+/// only annotations a commit newly introduces); `None` is returned.
+///
+/// Callers MUST gate this on `ColumnMappingMode::None`: with mapping enabled the annotations are
+/// load-bearing and must never be stripped. `current_has_cm` is whether the pre-write schema
+/// carried any column-mapping metadata (always `false` for CREATE, which has no prior schema);
+/// passing the bool rather than the schema lets ALTER avoid cloning its pre-alter schema.
+/// `candidate` is the schema the write would otherwise persist.
+pub(crate) fn strip_stray_column_mapping_metadata(
+    current_has_cm: bool,
+    candidate: &StructType,
+) -> Option<StructType> {
+    (!current_has_cm && schema_has_column_mapping_metadata(candidate)).then(|| {
+        debug!(
+            "Column mapping is disabled; stripping newly-introduced `delta.columnMapping.*` \
+             annotations from the schema before persisting."
+        );
+        drop_column_mapping_metadata(candidate)
+    })
+}
+
+/// Removes every [`COLUMN_MAPPING_METADATA_KEYS`] annotation from every field in `schema`
+/// (recursively), leaving all other field metadata intact.
+pub(crate) fn drop_column_mapping_metadata(schema: &StructType) -> StructType {
+    struct DropCmMetadata;
+    impl<'a> SchemaTransform<'a> for DropCmMetadata {
+        transform_output_type!(|'a, T| Cow<'a, T>);
+        fn transform_struct_field(&mut self, field: &'a StructField) -> Cow<'a, StructField> {
+            let data_type = self.transform(&field.data_type);
+            let mut metadata = field.metadata.clone();
+            let mut had_cm = false;
+            for key in COLUMN_MAPPING_METADATA_KEYS {
+                had_cm |= metadata.remove(key.as_ref()).is_some();
+            }
+            match data_type {
+                Cow::Borrowed(_) if !had_cm => Cow::Borrowed(field),
+                data_type => Cow::Owned(StructField {
+                    name: field.name.clone(),
+                    data_type: data_type.into_owned(),
+                    nullable: field.is_nullable(),
+                    metadata,
+                }),
+            }
+        }
+    }
+    DropCmMetadata.transform_struct(schema).into_owned()
+}
+
 /// Translates a logical [`ColumnName`] to physical. It can be top level or nested.
 ///
 /// Uses `StructType::walk_column_fields` to walk the column path through nested structs,
@@ -709,21 +853,21 @@ pub(crate) fn get_any_level_column_physical_name(
     schema: &StructType,
     col_name: &ColumnName,
     column_mapping_mode: ColumnMappingMode,
-) -> DeltaResult<ColumnName> {
-    let fields = schema.walk_column_fields(col_name)?;
+) -> KernelResult<ColumnName> {
+    let fields = schema.fields_of_path(col_name)?;
     let physical_path: Vec<String> = fields
         .iter()
-        .map(|field| -> DeltaResult<String> {
+        .map(|field| -> KernelResult<String> {
             if column_mapping_mode != ColumnMappingMode::None {
                 if !field.has_physical_name_annotation() {
-                    return Err(Error::Schema(format!(
+                    return Err(KernelError::Schema(format!(
                         "Column mapping is enabled but field '{}' lacks the {} annotation",
                         field.name,
                         ColumnMetadataKey::ColumnMappingPhysicalName.as_ref()
                     )));
                 }
                 if !field.has_id_annotation() {
-                    return Err(Error::Schema(format!(
+                    return Err(KernelError::Schema(format!(
                         "Column mapping is enabled but field '{}' lacks the {} annotation",
                         field.name,
                         ColumnMetadataKey::ColumnMappingId.as_ref()
@@ -733,24 +877,40 @@ pub(crate) fn get_any_level_column_physical_name(
 
             Ok(field.physical_name(column_mapping_mode).to_string())
         })
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<KernelResult<Vec<_>>>()?;
     Ok(ColumnName::new(physical_path))
 }
 
-/// Convert a physical column name to a logical column name by walking the schema.
+/// Convert a physical column name to a logical column name (with the leaf field's [`DataType`])
+/// by walking the schema.
 ///
-/// For each path component in the physical column, finds the field in the schema whose
-/// `physical_name(mode)` matches, and returns the field's logical name instead.
-pub(crate) fn physical_to_logical_column_name(
+/// Walks the schema once, matching each path component by `physical_name(mode)`, and returns the
+/// resolved logical [`ColumnName`] together with the data type of the final (leaf) field.
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) fn physical_to_logical_column_name_and_type(
     logical_schema: &StructType,
     physical_col: &ColumnName,
     column_mapping_mode: ColumnMappingMode,
-) -> DeltaResult<ColumnName> {
-    let fields = logical_schema.walk_column_fields_by(physical_col, |s, phys_name| {
-        s.fields()
-            .find(|f| f.physical_name(column_mapping_mode) == phys_name)
-    })?;
-    Ok(ColumnName::new(fields.iter().map(|f| f.name.clone())))
+) -> KernelResult<(ColumnName, DataType)> {
+    let mut fields = vec![];
+    logical_schema.visit_fields_of_path_by(
+        physical_col,
+        |s, phys_name| {
+            s.fields()
+                .find(|f| f.physical_name(column_mapping_mode) == phys_name)
+        },
+        |field| fields.push(field),
+    )?;
+    // `visit_fields_of_path_by` rejects an empty path and otherwise pushes one field per
+    // component, so on success `fields` is non-empty and its last element is the leaf.
+    let leaf_type = fields
+        .last()
+        .ok_or_else(|| {
+            KernelError::generic(format!("Column path '{physical_col}' resolved no fields"))
+        })?
+        .data_type()
+        .clone();
+    Ok((ColumnName::new(fields.iter().map(|f| &f.name)), leaf_type))
 }
 
 #[cfg(test)]
@@ -758,57 +918,110 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use super::*;
-    use crate::expressions::ColumnName;
-    use crate::schema::{DataType, MetadataValue, StructField, StructType};
-    use crate::utils::test_utils::{
-        assert_result_error_with_message, make_test_tc, test_deep_nested_schema_missing_leaf_cm,
+    use crate::expressions::{column_name, ColumnName};
+    #[cfg(feature = "udt-in-dev")]
+    use crate::schema::UserDefinedType;
+    use crate::schema::{schema, DataType, MetadataValue, StructField, StructType};
+    use crate::unit_test_utils::{
+        assert_result_error_with_message, column_mapping_physical_name_dedup_fixtures as fixtures,
+        test_deep_nested_schema_missing_leaf_cm, MockTableConfigurationBuilder,
     };
+    use crate::utils::FoldWithOption as _;
+
+    #[cfg(feature = "udt-in-dev")]
+    #[rstest::rstest]
+    fn test_udt_column_mapping_preserves_sql_type(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+        #[values(false, true)] assign_nested_field_ids: bool,
+    ) {
+        let sql_type = schema! {
+            nullable "kind": BYTE,
+            nullable "values": (ArrayType::new(DataType::DOUBLE, false)),
+            nullable "labels": (MapType::new(DataType::STRING, DataType::LONG, true)),
+        };
+        let udt = UserDefinedType::try_new(
+            sql_type,
+            [("class".into(), Some("example.Vector".into()))].into(),
+        )
+        .unwrap();
+        let schema = schema! { nullable "value": (udt.clone()) };
+        let mut max_id = 0;
+        let mapped =
+            assign_column_mapping_metadata(&schema, &mut max_id, assign_nested_field_ids).unwrap();
+        assert_eq!(max_id, 1);
+        validate_schema_column_mapping(&mapped, mode).unwrap();
+        let field = mapped.field("value").unwrap();
+        assert_eq!(
+            field.get_config_value(&ColumnMetadataKey::ColumnMappingId),
+            Some(&MetadataValue::Number(1))
+        );
+        assert!(field
+            .get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds)
+            .is_none());
+        let physical = field.make_physical(mode).unwrap();
+        assert_ne!(physical.name(), "value");
+        assert_eq!(physical.name(), field.physical_name(mode));
+        assert_eq!(
+            physical.get_config_value(&ColumnMetadataKey::ParquetFieldId),
+            Some(&MetadataValue::Number(1))
+        );
+        assert_eq!(physical.data_type(), &DataType::from(udt));
+    }
 
     #[test]
     fn test_column_mapping_mode() {
         let annotated = create_schema("5", "\"col-a7f4159c\"", "4", "\"col-5f422f40\"");
         let plain = create_schema(None, None, None, None);
         let cmm_id = HashMap::from([("delta.columnMapping.mode".to_string(), "id".to_string())]);
-        let no_props = HashMap::new();
+        let no_props: HashMap<String, String> = HashMap::new();
+
+        let mode_of = |schema: &StructType, protocol: &Protocol, props: &HashMap<_, _>| {
+            MockTableConfigurationBuilder::new()
+                .with_schema(schema.clone())
+                .with_protocol(protocol.clone())
+                .with_properties(props.clone())
+                .build()
+                .column_mapping_mode()
+        };
 
         // v2 legacy + mode=id => Id (annotated schema required)
-        let tc = make_test_tc(
-            annotated.clone(),
-            Protocol::try_new_legacy(2, 5).unwrap(),
-            cmm_id.clone(),
-        )
-        .unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::Id);
+        let protocol = Protocol::try_new_legacy(2, 5).unwrap();
+        assert_eq!(
+            mode_of(&annotated, &protocol, &cmm_id),
+            ColumnMappingMode::Id
+        );
 
         // v2 legacy + no mode => None
-        let tc = make_test_tc(
-            plain.clone(),
-            Protocol::try_new_legacy(2, 5).unwrap(),
-            no_props.clone(),
-        )
-        .unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(
+            mode_of(&plain, &protocol, &no_props),
+            ColumnMappingMode::None
+        );
 
         // v3 + empty features + mode=id => None (mode ignored without CM feature)
         let protocol =
             Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST).unwrap();
-        let tc = make_test_tc(plain.clone(), protocol.clone(), cmm_id.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(mode_of(&plain, &protocol, &cmm_id), ColumnMappingMode::None);
 
         // v3 + empty features + no mode => None
-        let tc = make_test_tc(plain.clone(), protocol, no_props.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(
+            mode_of(&plain, &protocol, &no_props),
+            ColumnMappingMode::None
+        );
 
         // v3 + CM feature + mode=id => Id
         let protocol =
             Protocol::try_new_modern([TableFeature::ColumnMapping], [TableFeature::ColumnMapping])
                 .unwrap();
-        let tc = make_test_tc(annotated.clone(), protocol.clone(), cmm_id.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::Id);
+        assert_eq!(
+            mode_of(&annotated, &protocol, &cmm_id),
+            ColumnMappingMode::Id
+        );
 
         // v3 + CM feature + no mode => None
-        let tc = make_test_tc(plain.clone(), protocol, no_props.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(
+            mode_of(&plain, &protocol, &no_props),
+            ColumnMappingMode::None
+        );
 
         // v3 + DV feature (no CM) + mode=id => None (mode ignored)
         let protocol = Protocol::try_new_modern(
@@ -816,12 +1029,13 @@ mod tests {
             [TableFeature::DeletionVectors],
         )
         .unwrap();
-        let tc = make_test_tc(plain.clone(), protocol.clone(), cmm_id.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(mode_of(&plain, &protocol, &cmm_id), ColumnMappingMode::None);
 
         // v3 + DV feature + no mode => None
-        let tc = make_test_tc(plain.clone(), protocol, no_props.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(
+            mode_of(&plain, &protocol, &no_props),
+            ColumnMappingMode::None
+        );
 
         // v3 + DV + CM features + mode=id => Id
         let protocol = Protocol::try_new_modern(
@@ -829,12 +1043,16 @@ mod tests {
             [TableFeature::DeletionVectors, TableFeature::ColumnMapping],
         )
         .unwrap();
-        let tc = make_test_tc(annotated.clone(), protocol.clone(), cmm_id.clone()).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::Id);
+        assert_eq!(
+            mode_of(&annotated, &protocol, &cmm_id),
+            ColumnMappingMode::Id
+        );
 
         // v3 + DV + CM features + no mode => None
-        let tc = make_test_tc(plain.clone(), protocol, no_props).unwrap();
-        assert_eq!(tc.column_mapping_mode(), ColumnMappingMode::None);
+        assert_eq!(
+            mode_of(&plain, &protocol, &no_props),
+            ColumnMappingMode::None
+        );
     }
 
     // Creates optional schema field annotations for column mapping id and physical name, as a
@@ -888,7 +1106,9 @@ mod tests {
             create_annotations(outer_id, outer_name)
         );
         println!("{schema}");
-        StructType::new_unchecked([serde_json::from_str(&schema).unwrap()])
+        schema! {
+            (serde_json::from_str::<StructField>(&schema).unwrap()),
+        }
     }
 
     #[test]
@@ -923,6 +1143,9 @@ mod tests {
             });
     }
 
+    // `validate_schema_column_mapping` is the strict validator: a stale annotation on a
+    // mapping-disabled table is rejected. The lenient path (used by reads) is covered by
+    // `test_validate_and_extract_tolerates_stale_annotations_when_disabled`.
     #[test]
     fn test_column_mapping_disabled() {
         let schema = create_schema(None, None, None, None);
@@ -938,25 +1161,210 @@ mod tests {
         validate_schema_column_mapping(&schema, ColumnMappingMode::None).expect_err("field name");
     }
 
+    /// A field carrying a stale `delta.columnMapping.*` annotation while mapping is disabled is
+    /// tolerated under [`StaleAnnotationPolicy::Ignore`] (the read path) -- it resolves to the
+    /// logical name with no id -- and rejected under [`StaleAnnotationPolicy::Reject`] (the write
+    /// path).
+    #[rstest::rstest]
+    #[case::physical_name_only(None, Some("col-abc"))]
+    #[case::id_only(Some(7), None)]
+    #[case::both(Some(7), Some("col-abc"))]
+    fn test_validate_and_extract_tolerates_stale_annotations_when_disabled(
+        #[case] stale_id: Option<i64>,
+        #[case] stale_physical_name: Option<&str>,
+    ) {
+        let mut metadata: Vec<(&str, MetadataValue)> = Vec::new();
+        if let Some(id) = stale_id {
+            metadata.push((
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ));
+        }
+        if let Some(name) = stale_physical_name {
+            metadata.push((
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(name.to_string()),
+            ));
+        }
+        let field = StructField::not_null("stale", DataType::INTEGER).with_metadata(metadata);
+
+        // Ignore: resolves to the logical name, no id.
+        let (physical_name, id) = validate_and_extract_column_mapping_annotations(
+            &field,
+            ColumnMappingMode::None,
+            StaleAnnotationPolicy::Ignore,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(physical_name, "stale");
+        assert_eq!(id, None);
+
+        // Reject: errors, naming the field.
+        assert_result_error_with_message(
+            validate_and_extract_column_mapping_annotations(
+                &field,
+                ColumnMappingMode::None,
+                StaleAnnotationPolicy::Reject,
+                &[],
+                None,
+                None,
+            )
+            .map(|_| ()),
+            "Column mapping is not enabled but field 'stale'",
+        );
+    }
+
     #[test]
     fn test_annotation_validation_reaches_struct_fields_in_map_value() {
-        let unannotated =
-            StructType::new_unchecked([StructField::new("x", DataType::INTEGER, false)]);
-        let schema = StructType::new_unchecked([make_cm_field(
-            "b",
-            1,
-            MapType::new(
-                DataType::STRING,
-                DataType::Struct(Box::new(unannotated)),
-                false,
-            ),
-        )]);
+        let unannotated = schema! { not_null "x": INTEGER };
+        let schema = schema! {
+            (make_cm_field("b", 1, MapType::new(DataType::STRING, unannotated, false))),
+        };
         validate_schema_column_mapping(&schema, ColumnMappingMode::Id)
             .expect_err("missing annotation on struct field inside map value");
     }
 
+    /// Every key in `COLUMN_MAPPING_METADATA_KEYS` counts as column-mapping metadata, whether it
+    /// sits on a top-level field or a nested struct leaf.
+    #[rstest::rstest]
+    fn test_schema_has_column_mapping_metadata_detects_each_key(
+        #[values(
+            ColumnMetadataKey::ColumnMappingId,
+            ColumnMetadataKey::ColumnMappingPhysicalName,
+            ColumnMetadataKey::ColumnMappingNestedIds,
+            ColumnMetadataKey::ParquetFieldId,
+            ColumnMetadataKey::ParquetFieldNestedIds
+        )]
+        key: ColumnMetadataKey,
+    ) {
+        // Top-level field carrying only this key.
+        let top_level = schema! {
+            (StructField::nullable("a", DataType::INTEGER)
+                .add_metadata([(key.as_ref(), MetadataValue::Number(1))])),
+        };
+        assert!(schema_has_column_mapping_metadata(&top_level));
+
+        // Same key on a nested struct leaf (clean top level).
+        let nested = schema! {
+            (StructField::nullable(
+                "outer",
+                schema! {
+                    (StructField::nullable("leaf", DataType::INTEGER)
+                        .add_metadata([(key.as_ref(), MetadataValue::Number(1))])),
+                },
+            )),
+        };
+        assert!(schema_has_column_mapping_metadata(&nested));
+    }
+
+    #[test]
+    fn test_schema_has_column_mapping_metadata_edge_cases() {
+        // Clean schema -> false.
+        let clean = schema! { nullable "a": INTEGER };
+        assert!(!schema_has_column_mapping_metadata(&clean));
+
+        // Detection is by key presence, not value type: a wrong-typed id still counts (it must, so
+        // the stripper -- which removes by presence -- never leaves a key the detector deemed
+        // absent).
+        let wrong_typed = schema! {
+            (StructField::nullable("a", DataType::INTEGER).add_metadata([(
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::String("not-a-number".to_string()),
+            )])),
+        };
+        assert!(schema_has_column_mapping_metadata(&wrong_typed));
+    }
+
+    #[test]
+    fn test_drop_column_mapping_metadata() {
+        // Top-level annotated field also carrying an unrelated key; nested annotated leaf.
+        let annotated_top = StructField::nullable("a", DataType::INTEGER).add_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(1),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String("col-a".to_string()),
+            ),
+            ("delta.identity.start", MetadataValue::Number(7)),
+        ]);
+        let schema = schema! {
+            (annotated_top),
+            (StructField::nullable(
+                "outer",
+                schema! {
+                    (make_cm_field("leaf", 2, DataType::INTEGER)),
+                },
+            )),
+        };
+
+        let stripped = drop_column_mapping_metadata(&schema);
+        assert!(!schema_has_column_mapping_metadata(&stripped));
+
+        // Unrelated metadata is preserved.
+        let a = stripped.field("a").unwrap();
+        assert!(a.column_mapping_id().is_none());
+        assert!(!a.has_physical_name_annotation());
+        assert_eq!(
+            a.metadata().get("delta.identity.start"),
+            Some(&MetadataValue::Number(7))
+        );
+
+        // Nested leaf is stripped too.
+        let DataType::Struct(outer) = stripped.field("outer").unwrap().data_type() else {
+            panic!("expected struct");
+        };
+        assert!(outer.field("leaf").unwrap().column_mapping_id().is_none());
+    }
+
+    #[test]
+    fn test_drop_column_mapping_metadata_strips_array_and_map_nested_leaves() {
+        // Annotated struct leaves living inside an array element and a map value.
+        let elem = schema! {
+            (make_cm_field("in_arr", 3, DataType::INTEGER)),
+        };
+        let val = schema! {
+            (make_cm_field("in_map", 4, DataType::INTEGER)),
+        };
+        let schema = schema! {
+            nullable "arr": (ArrayType::new(elem, true)),
+            nullable "m": (MapType::new(DataType::STRING, val, true)),
+        };
+        assert!(schema_has_column_mapping_metadata(&schema));
+
+        let stripped = drop_column_mapping_metadata(&schema);
+        assert!(!schema_has_column_mapping_metadata(&stripped));
+    }
+
+    #[test]
+    fn test_strip_stray_column_mapping_metadata() {
+        // Mode gating lives at the call sites; this helper only decides strip-vs-leave from the
+        // current-vs-candidate comparison.
+        let clean = schema! { nullable "a": INTEGER };
+        let annotated = schema! {
+            (make_cm_field("a", 1, DataType::INTEGER)),
+        };
+
+        // CREATE (no prior schema) introducing annotations -> stripped.
+        let stripped = strip_stray_column_mapping_metadata(false, &annotated)
+            .expect("newly-introduced annotations should be stripped");
+        assert!(!schema_has_column_mapping_metadata(&stripped));
+
+        // ALTER on a clean table introducing annotations -> stripped.
+        assert!(strip_stray_column_mapping_metadata(false, &annotated).is_some());
+
+        // ALTER on an already-annotated table -> left in place (no strip).
+        assert!(strip_stray_column_mapping_metadata(true, &annotated).is_none());
+
+        // Candidate carries no annotations -> nothing to strip.
+        assert!(strip_stray_column_mapping_metadata(false, &clean).is_none());
+    }
+
     fn make_cm_field(name: &str, id: i64, data_type: impl Into<DataType>) -> StructField {
-        StructField::new(name, data_type, false).with_metadata([
+        StructField::not_null(name, data_type).with_metadata([
             (
                 ColumnMetadataKey::ColumnMappingId.as_ref(),
                 MetadataValue::Number(id),
@@ -969,54 +1377,50 @@ mod tests {
     }
 
     fn cm_schema_same_level_duplicates() -> StructType {
-        StructType::new_unchecked([
-            make_cm_field("a", 1, DataType::INTEGER),
-            make_cm_field("b", 1, DataType::INTEGER),
-        ])
+        schema! {
+            (make_cm_field("a", 1, DataType::INTEGER)),
+            (make_cm_field("b", 1, DataType::INTEGER)),
+        }
     }
 
     fn cm_schema_nested_duplicates() -> StructType {
-        let nested = StructType::new_unchecked([
-            make_cm_field("x", 5, DataType::INTEGER),
-            make_cm_field("y", 5, DataType::INTEGER),
-        ]);
-        StructType::new_unchecked([make_cm_field(
-            "outer",
-            10,
-            DataType::Struct(Box::new(nested)),
-        )])
+        let nested = schema! {
+            (make_cm_field("x", 5, DataType::INTEGER)),
+            (make_cm_field("y", 5, DataType::INTEGER)),
+        };
+        schema! {
+            (make_cm_field("outer", 10, nested)),
+        }
     }
 
     fn cm_schema_cross_level_duplicates() -> StructType {
-        let nested = StructType::new_unchecked([make_cm_field("inner", 1, DataType::INTEGER)]);
-        StructType::new_unchecked([
-            make_cm_field("a", 1, DataType::INTEGER),
-            make_cm_field("b", 2, DataType::Struct(Box::new(nested))),
-        ])
+        let nested = schema! {
+            (make_cm_field("inner", 1, DataType::INTEGER)),
+        };
+        schema! {
+            (make_cm_field("a", 1, DataType::INTEGER)),
+            (make_cm_field("b", 2, nested)),
+        }
     }
 
     fn cm_schema_array_duplicates() -> StructType {
-        let element = StructType::new_unchecked([make_cm_field("x", 1, DataType::INTEGER)]);
-        StructType::new_unchecked([
-            make_cm_field("a", 1, DataType::INTEGER),
-            make_cm_field(
-                "b",
-                2,
-                ArrayType::new(DataType::Struct(Box::new(element)), false),
-            ),
-        ])
+        let element = schema! {
+            (make_cm_field("x", 1, DataType::INTEGER)),
+        };
+        schema! {
+            (make_cm_field("a", 1, DataType::INTEGER)),
+            (make_cm_field("b", 2, ArrayType::new(element, false))),
+        }
     }
 
     fn cm_schema_map_duplicates() -> StructType {
-        let value = StructType::new_unchecked([make_cm_field("x", 1, DataType::INTEGER)]);
-        StructType::new_unchecked([
-            make_cm_field("a", 1, DataType::INTEGER),
-            make_cm_field(
-                "b",
-                2,
-                MapType::new(DataType::STRING, DataType::Struct(Box::new(value)), false),
-            ),
-        ])
+        let value = schema! {
+            (make_cm_field("x", 1, DataType::INTEGER)),
+        };
+        schema! {
+            (make_cm_field("a", 1, DataType::INTEGER)),
+            (make_cm_field("b", 2, MapType::new(DataType::STRING, value, false))),
+        }
     }
 
     #[rstest::rstest]
@@ -1041,6 +1445,46 @@ mod tests {
             ),
             "Duplicate column mapping ID",
         );
+    }
+
+    #[rstest::rstest]
+    #[case::accepted_distinct_paths(fixtures::same_phy_name_different_paths(), None)]
+    #[case::rejected_deeply_nested_repeat(
+        fixtures::deeply_nested_repeat_physical_paths(),
+        Some({
+            let (a, b) =
+                fixtures::deeply_nested_collider_paths();
+            format!("assigned to both '{a}' and '{b}'")
+        }),
+    )]
+    #[case::multiple_violations_reports_first(
+        fixtures::multiple_physical_name_collisions(),
+        Some("'p' assigned to both 'a' and 'b'".to_string()),
+    )]
+    fn test_dup_physical_name(
+        #[case] schema: StructType,
+        #[case] expected_error_substring: Option<String>,
+    ) {
+        // The same dedup rules should apply under both CM modes.
+        for mode in [ColumnMappingMode::Name, ColumnMappingMode::Id] {
+            let result = validate_schema_column_mapping(&schema, mode);
+            match &expected_error_substring {
+                None => {
+                    result.expect("schema must validate");
+                }
+                Some(substr) => {
+                    assert_result_error_with_message(result.as_ref().map(|_| ()), substr);
+                    // For the multiple-violations case, also confirm the deeper site was never
+                    // reported.
+                    if let Err(e) = &result {
+                        assert!(
+                            !e.to_string().contains("'q'"),
+                            "walker must short-circuit on first collision under {mode:?}; got: {e}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -1117,30 +1561,31 @@ mod tests {
         let path = |segments: &[&str]| segments.iter().map(|s| s.to_string()).collect();
         match shape {
             SchemaShape::Flat => {
-                let schema = StructType::new_unchecked([
-                    StructField::nullable("unannotated_sibling", DataType::STRING),
-                    field_under_test,
-                ]);
+                let schema = schema! {
+                    nullable "unannotated_sibling": STRING,
+                    (field_under_test),
+                };
                 (schema, path(&[FIELD_UNDER_TEST]))
             }
             SchemaShape::NestedStruct => {
-                let inner = StructType::new_unchecked([field_under_test]);
-                let schema = StructType::new_unchecked([
-                    StructField::nullable("unannotated_sibling", DataType::STRING),
-                    StructField::nullable("outer", DataType::Struct(Box::new(inner))),
-                ]);
+                let inner = schema! {
+                    (field_under_test),
+                };
+                let schema = schema! {
+                    nullable "unannotated_sibling": STRING,
+                    nullable "outer": (inner),
+                };
                 (schema, path(&["outer", FIELD_UNDER_TEST]))
             }
             SchemaShape::DeeplyNestedStruct => {
-                let innermost = StructType::new_unchecked([field_under_test]);
-                let middle = StructType::new_unchecked([StructField::nullable(
-                    "middle",
-                    DataType::Struct(Box::new(innermost)),
-                )]);
-                let schema = StructType::new_unchecked([
-                    StructField::nullable("unannotated_sibling", DataType::STRING),
-                    StructField::nullable("outer", DataType::Struct(Box::new(middle))),
-                ]);
+                let innermost = schema! {
+                    (field_under_test),
+                };
+                let middle = schema! { nullable "middle": (innermost) };
+                let schema = schema! {
+                    nullable "unannotated_sibling": STRING,
+                    nullable "outer": (middle),
+                };
                 (schema, path(&["outer", "middle", FIELD_UNDER_TEST]))
             }
         }
@@ -1367,7 +1812,9 @@ mod tests {
         #[case] preserved_physical_name: Option<&str>,
     ) {
         let field = make_field_under_test(None, preserved_physical_name);
-        let schema = StructType::new_unchecked([field]);
+        let schema = schema! {
+            (field),
+        };
 
         let mut max_id = i64::MAX;
         let err = assign_column_mapping_metadata(&schema, &mut max_id, false)
@@ -1443,7 +1890,10 @@ mod tests {
                 ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
                 MetadataValue::String("user-supplied".to_string()),
             )]);
-        let schema = StructType::new_unchecked([preserved, needs_allocation]);
+        let schema = schema! {
+            (preserved),
+            (needs_allocation),
+        };
 
         let mut max_id = find_max_column_id_in_schema(&schema).unwrap_or(0);
         let err = assign_column_mapping_metadata(&schema, &mut max_id, false)
@@ -1458,15 +1908,15 @@ mod tests {
 
     #[test]
     fn test_assign_column_mapping_metadata_nested_struct() {
-        let inner = StructType::new_unchecked([
-            StructField::new("x", DataType::INTEGER, false),
-            StructField::new("y", DataType::STRING, true),
-        ]);
+        let inner = schema! {
+            not_null "x": INTEGER,
+            nullable "y": STRING,
+        };
 
-        let schema = StructType::new_unchecked([
-            StructField::new("a", DataType::INTEGER, false),
-            StructField::new("nested", DataType::Struct(Box::new(inner)), true),
-        ]);
+        let schema = schema! {
+            not_null "a": INTEGER,
+            nullable "nested": (inner),
+        };
 
         let mut max_id = 0;
         let result = assign_column_mapping_metadata(&schema, &mut max_id, false).unwrap();
@@ -1543,22 +1993,12 @@ mod tests {
         // Test: map<struct<k: int>, struct<v: int>>
         // Both key and value are structs that need column mapping metadata
 
-        let key_struct =
-            StructType::new_unchecked([StructField::new("k", DataType::INTEGER, false)]);
-        let value_struct =
-            StructType::new_unchecked([StructField::new("v", DataType::INTEGER, false)]);
+        let key_struct = schema! { not_null "k": INTEGER };
+        let value_struct = schema! { not_null "v": INTEGER };
 
-        let map_type = MapType::new(
-            DataType::Struct(Box::new(key_struct)),
-            DataType::Struct(Box::new(value_struct)),
-            true,
-        );
+        let map_type = MapType::new(key_struct, value_struct, true);
 
-        let schema = StructType::new_unchecked([StructField::new(
-            "my_map",
-            DataType::Map(Box::new(map_type)),
-            true,
-        )]);
+        let schema = schema! { nullable "my_map": (map_type) };
 
         let mut max_id = 0;
         let result = assign_column_mapping_metadata(&schema, &mut max_id, false).unwrap();
@@ -1595,16 +2035,11 @@ mod tests {
     fn test_assign_column_mapping_metadata_array_with_struct_element() {
         // Test: array<struct<elem: int>>
 
-        let elem_struct =
-            StructType::new_unchecked([StructField::new("elem", DataType::INTEGER, false)]);
+        let elem_struct = schema! { not_null "elem": INTEGER };
 
-        let array_type = ArrayType::new(DataType::Struct(Box::new(elem_struct)), true);
+        let array_type = ArrayType::new(elem_struct, true);
 
-        let schema = StructType::new_unchecked([StructField::new(
-            "my_array",
-            DataType::Array(Box::new(array_type)),
-            true,
-        )]);
+        let schema = schema! { nullable "my_array": (array_type) };
 
         let mut max_id = 0;
         let result = assign_column_mapping_metadata(&schema, &mut max_id, false).unwrap();
@@ -1636,17 +2071,12 @@ mod tests {
     fn test_assign_column_mapping_metadata_double_nested_array() {
         // Test: array<array<struct<deep: int>>>
 
-        let deep_struct =
-            StructType::new_unchecked([StructField::new("deep", DataType::INTEGER, false)]);
+        let deep_struct = schema! { not_null "deep": INTEGER };
 
-        let inner_array = ArrayType::new(DataType::Struct(Box::new(deep_struct)), true);
-        let outer_array = ArrayType::new(DataType::Array(Box::new(inner_array)), true);
+        let inner_array = ArrayType::new(deep_struct, true);
+        let outer_array = ArrayType::new(inner_array, true);
 
-        let schema = StructType::new_unchecked([StructField::new(
-            "nested_arrays",
-            DataType::Array(Box::new(outer_array)),
-            true,
-        )]);
+        let schema = schema! { nullable "nested_arrays": (outer_array) };
 
         let mut max_id = 0;
         let result = assign_column_mapping_metadata(&schema, &mut max_id, false).unwrap();
@@ -1681,27 +2111,17 @@ mod tests {
         // Test: array<map<array<struct<k: int>>, array<struct<v: int>>>>
         // Deeply nested array-map-array-struct combination
 
-        let key_struct =
-            StructType::new_unchecked([StructField::new("k", DataType::INTEGER, false)]);
-        let value_struct =
-            StructType::new_unchecked([StructField::new("v", DataType::INTEGER, false)]);
+        let key_struct = schema! { not_null "k": INTEGER };
+        let value_struct = schema! { not_null "v": INTEGER };
 
-        let key_array = ArrayType::new(DataType::Struct(Box::new(key_struct)), true);
-        let value_array = ArrayType::new(DataType::Struct(Box::new(value_struct)), true);
+        let key_array = ArrayType::new(key_struct, true);
+        let value_array = ArrayType::new(value_struct, true);
 
-        let inner_map = MapType::new(
-            DataType::Array(Box::new(key_array)),
-            DataType::Array(Box::new(value_array)),
-            true,
-        );
+        let inner_map = MapType::new(key_array, value_array, true);
 
-        let outer_array = ArrayType::new(DataType::Map(Box::new(inner_map)), true);
+        let outer_array = ArrayType::new(inner_map, true);
 
-        let schema = StructType::new_unchecked([StructField::new(
-            "cursed",
-            DataType::Array(Box::new(outer_array)),
-            true,
-        )]);
+        let schema = schema! { nullable "cursed": (outer_array) };
 
         let mut max_id = 0;
         let result = assign_column_mapping_metadata(&schema, &mut max_id, false).unwrap();
@@ -1747,8 +2167,8 @@ mod tests {
 
     #[test]
     fn test_get_any_level_column_physical_name_success() {
-        let inner = StructType::new_unchecked([StructField::new("y", DataType::INTEGER, false)
-            .add_metadata([
+        let inner = schema! {
+            (StructField::not_null("y", DataType::INTEGER).add_metadata([
                 (
                     ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
                     MetadataValue::String("col-inner-y".to_string()),
@@ -1757,28 +2177,26 @@ mod tests {
                     ColumnMetadataKey::ColumnMappingId.as_ref(),
                     MetadataValue::Number(2),
                 ),
-            ])]);
+            ])),
+        };
 
-        let schema = StructType::new_unchecked([StructField::new(
-            "a",
-            DataType::Struct(Box::new(inner)),
-            true,
-        )
-        .add_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                MetadataValue::String("col-outer-a".to_string()),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref(),
-                MetadataValue::Number(1),
-            ),
-        ])]);
+        let schema = schema! {
+            (StructField::nullable("a", inner).add_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("col-outer-a".to_string()),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(1),
+                ),
+            ])),
+        };
 
         // Top-level column
         let result = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["a"]),
+            &column_name!("a"),
             ColumnMappingMode::Name,
         )
         .unwrap();
@@ -1788,7 +2206,7 @@ mod tests {
         // Nested column
         let result = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["a", "y"]),
+            &column_name!("a.y"),
             ColumnMappingMode::Name,
         )
         .unwrap();
@@ -1798,22 +2216,22 @@ mod tests {
         // No mapping mode returns logical names (annotations are ignored)
         let result = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["a", "y"]),
+            &column_name!("a.y"),
             ColumnMappingMode::None,
         )
         .unwrap();
-        assert_eq!(result, ColumnName::new(["a", "y"]));
+        assert_eq!(result, column_name!("a.y"));
         assert_eq!(result.path().len(), 2);
     }
 
     #[test]
     fn test_get_any_level_column_physical_name_errors() {
-        let schema = StructType::new_unchecked([StructField::new("a", DataType::INTEGER, false)]);
+        let schema = schema! { not_null "a": INTEGER };
 
         // Non-existent top-level column
         let result = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["nonexistent"]),
+            &column_name!("nonexistent"),
             ColumnMappingMode::None,
         );
         assert!(result.is_err());
@@ -1821,7 +2239,7 @@ mod tests {
         // Nested path on a non-struct field
         let result = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["a", "b"]),
+            &column_name!("a.b"),
             ColumnMappingMode::None,
         );
         assert!(result.is_err());
@@ -1839,7 +2257,7 @@ mod tests {
         #[case] has_id: bool,
         #[case] expected_err: &str,
     ) {
-        let mut inner_field = StructField::new("y", DataType::INTEGER, false);
+        let mut inner_field = StructField::not_null("y", DataType::INTEGER);
         if has_physical_name {
             inner_field = inner_field.add_metadata([(
                 ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
@@ -1853,26 +2271,25 @@ mod tests {
             )]);
         }
 
-        let inner = StructType::new_unchecked([inner_field]);
-        let schema = StructType::new_unchecked([StructField::new(
-            "a",
-            DataType::Struct(Box::new(inner)),
-            true,
-        )
-        .add_metadata([
-            (
-                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                MetadataValue::String("col-outer-a".to_string()),
-            ),
-            (
-                ColumnMetadataKey::ColumnMappingId.as_ref(),
-                MetadataValue::Number(1),
-            ),
-        ])]);
+        let inner = schema! {
+            (inner_field),
+        };
+        let schema = schema! {
+            (StructField::nullable("a", inner).add_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("col-outer-a".to_string()),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(1),
+                ),
+            ])),
+        };
 
         let err = get_any_level_column_physical_name(
             &schema,
-            &ColumnName::new(["a", "y"]),
+            &column_name!("a.y"),
             ColumnMappingMode::Name,
         )
         .unwrap_err()
@@ -1896,11 +2313,10 @@ mod tests {
         #[case] annotation: Option<MetadataValue>,
         #[case] expected: Option<&str>,
     ) {
-        let mut field = StructField::new("a", DataType::INTEGER, true);
-        if let Some(value) = annotation {
-            field = field
-                .add_metadata([(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), value)]);
-        }
+        let field =
+            StructField::nullable("a", DataType::INTEGER).fold_with(annotation, |field, value| {
+                field.add_metadata([(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), value)])
+            });
         let result = expect_physical_name(&field);
         match expected {
             Some(expected) => assert_eq!(result.unwrap(), expected),
@@ -1925,39 +2341,49 @@ mod tests {
 
     #[test]
     fn physical_to_logical_no_mapping() {
-        let schema = StructType::new_unchecked(vec![
-            StructField::new("id", DataType::INTEGER, false),
-            StructField::new("name", DataType::STRING, true),
-        ]);
-        let physical_col = ColumnName::new(["id"]);
-        let result =
-            physical_to_logical_column_name(&schema, &physical_col, ColumnMappingMode::None)
-                .unwrap();
-        assert_eq!(result, ColumnName::new(["id"]));
+        let schema = schema! {
+            not_null "id": INTEGER,
+            nullable "name": STRING,
+        };
+        let physical_col = column_name!("id");
+        let (logical, data_type) = physical_to_logical_column_name_and_type(
+            &schema,
+            &physical_col,
+            ColumnMappingMode::None,
+        )
+        .unwrap();
+        assert_eq!(logical, column_name!("id"));
+        assert_eq!(data_type, DataType::INTEGER);
     }
 
     #[test]
     fn physical_to_logical_with_name_mapping() {
-        let field = StructField::new("user_id", DataType::INTEGER, false).with_metadata([(
+        let field = StructField::not_null("user_id", DataType::INTEGER).with_metadata([(
             "delta.columnMapping.physicalName".to_string(),
             MetadataValue::String("col-abc-123".to_string()),
         )]);
-        let schema = StructType::new_unchecked(vec![field]);
+        let schema = schema! { (field) };
 
         let physical_col = ColumnName::new(["col-abc-123"]);
-        let result =
-            physical_to_logical_column_name(&schema, &physical_col, ColumnMappingMode::Name)
-                .unwrap();
-        assert_eq!(result, ColumnName::new(["user_id"]));
+        let (logical, data_type) = physical_to_logical_column_name_and_type(
+            &schema,
+            &physical_col,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+        assert_eq!(logical, column_name!("user_id"));
+        assert_eq!(data_type, DataType::INTEGER);
     }
 
     #[test]
     fn physical_to_logical_not_found() {
-        let schema =
-            StructType::new_unchecked(vec![StructField::new("id", DataType::INTEGER, false)]);
-        let physical_col = ColumnName::new(["nonexistent"]);
-        let result =
-            physical_to_logical_column_name(&schema, &physical_col, ColumnMappingMode::None);
+        let schema = schema! { not_null "id": INTEGER };
+        let physical_col = column_name!("nonexistent");
+        let result = physical_to_logical_column_name_and_type(
+            &schema,
+            &physical_col,
+            ColumnMappingMode::None,
+        );
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -1967,33 +2393,37 @@ mod tests {
 
     #[test]
     fn physical_to_logical_nested_struct_with_mapping() {
-        let inner_field = StructField::new("city", DataType::STRING, true).with_metadata([(
+        let inner_field = StructField::nullable("city", DataType::STRING).with_metadata([(
             "delta.columnMapping.physicalName".to_string(),
             MetadataValue::String("col-inner-456".to_string()),
         )]);
-        let inner_struct = StructType::new_unchecked(vec![inner_field]);
-        let outer_field =
-            StructField::new("address", DataType::Struct(Box::new(inner_struct)), true)
-                .with_metadata([(
-                    "delta.columnMapping.physicalName".to_string(),
-                    MetadataValue::String("col-outer-123".to_string()),
-                )]);
-        let schema = StructType::new_unchecked(vec![outer_field]);
+        let inner_struct = schema! { (inner_field) };
+        let outer_field = StructField::nullable("address", inner_struct).with_metadata([(
+            "delta.columnMapping.physicalName".to_string(),
+            MetadataValue::String("col-outer-123".to_string()),
+        )]);
+        let schema = schema! { (outer_field) };
 
         let physical_col = ColumnName::new(["col-outer-123", "col-inner-456"]);
-        let result =
-            physical_to_logical_column_name(&schema, &physical_col, ColumnMappingMode::Name)
-                .unwrap();
-        assert_eq!(result, ColumnName::new(["address", "city"]));
+        let (logical, data_type) = physical_to_logical_column_name_and_type(
+            &schema,
+            &physical_col,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+        assert_eq!(logical, column_name!("address.city"));
+        assert_eq!(data_type, DataType::STRING);
     }
 
     #[test]
     fn physical_to_logical_non_struct_intermediate_errors() {
-        let schema =
-            StructType::new_unchecked(vec![StructField::new("id", DataType::INTEGER, false)]);
-        let physical_col = ColumnName::new(["id", "nested"]);
-        let result =
-            physical_to_logical_column_name(&schema, &physical_col, ColumnMappingMode::None);
+        let schema = schema! { not_null "id": INTEGER };
+        let physical_col = column_name!("id.nested");
+        let result = physical_to_logical_column_name_and_type(
+            &schema,
+            &physical_col,
+            ColumnMappingMode::None,
+        );
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -2003,7 +2433,7 @@ mod tests {
 
     // === find_max_column_id_in_schema tests ===
 
-    fn field_with_id(name: &str, ty: DataType, id: i64) -> StructField {
+    fn field_with_id(name: &str, ty: impl Into<DataType>, id: i64) -> StructField {
         let mut f = StructField::nullable(name, ty);
         f.metadata.insert(
             ColumnMetadataKey::ColumnMappingId.as_ref().to_string(),
@@ -2014,72 +2444,57 @@ mod tests {
 
     #[test]
     fn find_max_column_id_empty_schema_is_none() {
-        let schema =
-            StructType::try_new(vec![StructField::nullable("a", DataType::STRING)]).unwrap();
+        let schema = schema! { nullable "a": STRING };
         assert_eq!(find_max_column_id_in_schema(&schema), None);
     }
 
     #[test]
     fn find_max_column_id_top_level_only() {
-        let schema = StructType::try_new(vec![
-            field_with_id("a", DataType::STRING, 1),
-            field_with_id("b", DataType::INTEGER, 3),
-            field_with_id("c", DataType::STRING, 2),
-        ])
-        .unwrap();
+        let schema = schema! {
+            (field_with_id("a", DataType::STRING, 1)),
+            (field_with_id("b", DataType::INTEGER, 3)),
+            (field_with_id("c", DataType::STRING, 2)),
+        };
         assert_eq!(find_max_column_id_in_schema(&schema), Some(3));
     }
 
     #[test]
     fn find_max_column_id_nested_struct() {
-        let inner = DataType::Struct(Box::new(
-            StructType::try_new(vec![
-                field_with_id("x", DataType::STRING, 7),
-                field_with_id("y", DataType::STRING, 5),
-            ])
-            .unwrap(),
-        ));
-        let schema = StructType::try_new(vec![
-            field_with_id("outer", inner, 2),
-            field_with_id("sibling", DataType::STRING, 3),
-        ])
-        .unwrap();
+        let inner = schema! {
+            (field_with_id("x", DataType::STRING, 7)),
+            (field_with_id("y", DataType::STRING, 5)),
+        };
+        let schema = schema! {
+            (field_with_id("outer", inner, 2)),
+            (field_with_id("sibling", DataType::STRING, 3)),
+        };
         assert_eq!(find_max_column_id_in_schema(&schema), Some(7));
     }
 
     #[test]
     fn find_max_column_id_array_and_map_recurse_into_element_types() {
-        let array_elem_struct = DataType::Array(Box::new(ArrayType::new(
-            DataType::Struct(Box::new(
-                StructType::try_new(vec![field_with_id("deep", DataType::STRING, 42)]).unwrap(),
-            )),
+        let array_elem_struct = ArrayType::new(
+            schema! { (field_with_id("deep", DataType::STRING, 42)) },
             true,
-        )));
-        let map_ty = DataType::Map(Box::new(MapType::new(
+        );
+        let map_ty = MapType::new(
             DataType::STRING,
-            DataType::Struct(Box::new(
-                StructType::try_new(vec![field_with_id("inside", DataType::STRING, 9)]).unwrap(),
-            )),
+            schema! { (field_with_id("inside", DataType::STRING, 9)) },
             false,
-        )));
-        let schema = StructType::try_new(vec![
-            field_with_id("arr", array_elem_struct, 1),
-            field_with_id("m", map_ty, 2),
-        ])
-        .unwrap();
+        );
+        let schema = schema! {
+            (field_with_id("arr", array_elem_struct, 1)),
+            (field_with_id("m", map_ty, 2)),
+        };
         assert_eq!(find_max_column_id_in_schema(&schema), Some(42));
     }
 
     #[test]
     fn find_max_column_id_map_with_struct_key_recurses() {
-        let key_struct = DataType::Struct(Box::new(
-            StructType::try_new(vec![field_with_id("key_id", DataType::INTEGER, 17)]).unwrap(),
-        ));
-        let value_struct = DataType::Struct(Box::new(
-            StructType::try_new(vec![field_with_id("val_id", DataType::INTEGER, 11)]).unwrap(),
-        ));
-        let map_ty = DataType::Map(Box::new(MapType::new(key_struct, value_struct, false)));
-        let schema = StructType::try_new(vec![field_with_id("m", map_ty, 1)]).unwrap();
+        let key_struct = schema! { (field_with_id("key_id", DataType::INTEGER, 17)) };
+        let value_struct = schema! { (field_with_id("val_id", DataType::INTEGER, 11)) };
+        let map_ty = MapType::new(key_struct, value_struct, false);
+        let schema = schema! { (field_with_id("m", map_ty, 1)) };
         // Max should come from the key struct's `key_id = 17`, beating value's 11 and
         // top-level's 1.
         assert_eq!(find_max_column_id_in_schema(&schema), Some(17));
@@ -2090,15 +2505,12 @@ mod tests {
     /// top-level `v=4`.
     #[test]
     fn find_max_column_id_variant_recurses_into_inner_fields() {
-        let variant = DataType::Variant(Box::new(
-            StructType::try_new(vec![
-                field_with_id("metadata", DataType::BINARY, 10),
-                field_with_id("value", DataType::BINARY, 20),
-                field_with_id("shred", DataType::STRING, 23),
-            ])
-            .unwrap(),
-        ));
-        let schema = StructType::try_new(vec![field_with_id("v", variant, 4)]).unwrap();
+        let variant = DataType::Variant(Box::new(schema! {
+            (field_with_id("metadata", DataType::BINARY, 10)),
+            (field_with_id("value", DataType::BINARY, 20)),
+            (field_with_id("shred", DataType::STRING, 23)),
+        }));
+        let schema = schema! { (field_with_id("v", variant, 4)) };
         assert_eq!(find_max_column_id_in_schema(&schema), Some(23));
     }
 
@@ -2108,11 +2520,7 @@ mod tests {
     fn find_max_column_id_picks_up_nested_ids_metadata() {
         let mut field = field_with_id(
             "m",
-            DataType::Map(Box::new(MapType::new(
-                DataType::INTEGER,
-                DataType::INTEGER,
-                false,
-            ))),
+            MapType::new(DataType::INTEGER, DataType::INTEGER, false),
             1,
         );
         field.metadata.insert(
@@ -2124,7 +2532,7 @@ mod tests {
                 "m.value": 99,
             })),
         );
-        let schema = StructType::try_new(vec![field]).unwrap();
+        let schema = schema! { (field) };
         assert_eq!(find_max_column_id_in_schema(&schema), Some(99));
     }
 }

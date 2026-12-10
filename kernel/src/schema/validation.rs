@@ -4,11 +4,14 @@
 
 use std::collections::HashSet;
 
-use crate::schema::{ColumnMetadataKey, StructField, StructType};
-use crate::table_configuration::TableConfiguration;
-use crate::table_features::{ColumnMappingMode, TableFeature};
-use crate::transforms::SchemaTransform;
-use crate::{transform_output_type, DeltaResult, Error};
+use crate::schema::{StructField, StructType};
+use crate::table_changes::{
+    CHANGE_TYPE_COL_NAME, COMMIT_TIMESTAMP_COL_NAME, COMMIT_VERSION_COL_NAME,
+};
+use crate::table_features::ColumnMappingMode;
+use crate::transforms::{transform_output_type, SchemaTransform};
+use crate::utils::require;
+use crate::{KernelError, KernelResult};
 
 /// Characters that are invalid in Parquet column names when column mapping is disabled.
 /// These characters have special meaning in Parquet schema syntax.
@@ -17,24 +20,60 @@ const INVALID_PARQUET_CHARS: &[char] = &[' ', ',', ';', '{', '}', '(', ')', '\n'
 /// Validates a schema for CREATE TABLE or ALTER TABLE.
 ///
 /// Performs the following checks:
-/// 1. Schema is non-empty
-/// 2. No duplicate column names (case-insensitive, including nested fields)
-/// 3. Column names contain only valid characters
-/// 4. Rejects fields with `delta.invariants` metadata (SQL expression invariants are not supported
-///    by kernel; see `TableConfiguration::ensure_write_supported`)
+/// 1. No duplicate column names (case-insensitive, including nested fields)
+/// 2. Column names contain only valid characters
+/// 3. Rejects fields with `delta.invariants` metadata (SQL expression invariants are not supported
+///    by kernel)
+/// 4. When `cdf_enabled` is true, rejects top-level column names reserved by CDF (case-insensitive)
 pub(crate) fn validate_schema(
     schema: &StructType,
     column_mapping_mode: ColumnMappingMode,
-) -> DeltaResult<()> {
-    if schema.num_fields() == 0 {
-        return Err(Error::generic("Schema cannot be empty"));
-    }
+    cdf_enabled: bool,
+) -> KernelResult<()> {
     let mut validator = SchemaValidator::new(column_mapping_mode);
     // We reuse the SchemaTransform trait for its recursive traversal machinery.
     // The validator never transforms the schema -- it only inspects fields and
     // collects errors. The return value is intentionally discarded.
     validator.transform_struct(schema);
-    validator.into_result()
+    validator.into_result()?;
+    if cdf_enabled {
+        validate_cdf_column_names(schema, column_mapping_mode)?;
+    }
+    Ok(())
+}
+
+/// Rejects CDF-reserved top-level logical names and top-level physical name `_change_type`
+/// (case-insensitive). Among the CDF-reserved column names, only `_change_type` is stored in
+/// parquet, so for top-level physical name we only need to check it.
+fn validate_cdf_column_names(
+    schema: &StructType,
+    column_mapping_mode: ColumnMappingMode,
+) -> KernelResult<()> {
+    for field in schema.fields() {
+        let name = field.name();
+        require!(
+            ![
+                CHANGE_TYPE_COL_NAME,
+                COMMIT_VERSION_COL_NAME,
+                COMMIT_TIMESTAMP_COL_NAME,
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved)),
+            KernelError::schema(format!(
+                "Column '{name}' is reserved for Change Data Feed and cannot appear in the \
+                 table schema when delta.enableChangeDataFeed is true"
+            ))
+        );
+        let physical_name = field.physical_name(column_mapping_mode);
+        require!(
+            !physical_name.eq_ignore_ascii_case(CHANGE_TYPE_COL_NAME),
+            KernelError::schema(format!(
+                "Column '{name}' has physical name '{physical_name}', which is reserved for \
+                 Change Data Feed when delta.enableChangeDataFeed is true"
+            ))
+        );
+    }
+    Ok(())
 }
 
 /// Schema visitor that validates field names, detects duplicates, and rejects
@@ -64,11 +103,11 @@ impl SchemaValidator {
         }
     }
 
-    fn into_result(self) -> DeltaResult<()> {
+    fn into_result(self) -> KernelResult<()> {
         if self.errors.is_empty() {
             Ok(())
         } else {
-            Err(Error::generic(format!(
+            Err(KernelError::generic(format!(
                 "Schema validation failed:\n- {}",
                 self.errors.join("\n- ")
             )))
@@ -91,9 +130,7 @@ impl<'a> SchemaTransform<'a> for SchemaValidator {
         self.current_path.push(field.name().to_ascii_lowercase());
 
         // Reject `delta.invariants` metadata on any field. Kernel cannot evaluate SQL
-        // expression invariants, so writing to any table with invariants metadata is
-        // blocked by `TableConfiguration::ensure_write_supported`. Reject at create
-        // time with a clearer, path-aware error.
+        // expression invariants, so reject at create time with a clear, path-aware error.
         //
         // Note: unlike `NonNullFieldChecker`, this validator intentionally does NOT
         // skip recursion into variant internals. Variants are not expected to carry
@@ -124,70 +161,20 @@ impl<'a> SchemaTransform<'a> for SchemaValidator {
     }
 }
 
-/// `parquet.field.nested.ids` is to be deprecated in favor of `delta.columnMapping.nested.ids`.
-/// Validates that no fields in the schema have `parquet.field.nested.ids` metadata.
-///
-/// Tracking issue: <https://github.com/delta-io/delta/issues/6688>
-pub(crate) fn validate_iceberg_compat_v3_no_legacy_nested_id(
-    tc: &TableConfiguration,
-) -> DeltaResult<()> {
-    if !tc.is_feature_enabled(&TableFeature::IcebergCompatV3) {
-        return Ok(());
-    }
-    let mut v = LegacyNestedIdsVisitor {
-        path: vec![],
-        offender: None,
-    };
-    v.transform_struct(&tc.logical_schema());
-    let Some(offender) = v.offender else {
-        return Ok(());
-    };
-    Err(Error::generic(format!(
-        "field `{offender}` carries deprecated `{}` metadata; use `{}` instead. \
-         See https://github.com/delta-io/delta/issues/6688",
-        ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-        ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-    )))
-}
-
-struct LegacyNestedIdsVisitor {
-    path: Vec<String>,
-    offender: Option<String>,
-}
-
-impl<'a> SchemaTransform<'a> for LegacyNestedIdsVisitor {
-    transform_output_type!(|'a, T| ());
-
-    fn transform_struct_field(&mut self, f: &'a StructField) {
-        if self.offender.is_some() {
-            return;
-        }
-        self.path.push(f.name().to_string());
-        if f.metadata()
-            .contains_key(ColumnMetadataKey::ParquetFieldNestedIds.as_ref())
-        {
-            self.offender = Some(self.path.join("."));
-            return;
-        }
-        self.recurse_into_struct_field(f);
-        self.path.pop();
-    }
-}
-
 /// Validates an individual field name.
 ///
 /// When column mapping is disabled, rejects names containing Parquet special characters.
 /// When column mapping is enabled, only rejects newlines since physical names are
 /// auto-generated but newlines in column names break metadata serialization regardless
 /// of column mapping mode.
-fn validate_field_name(name: &str, cm_enabled: bool) -> DeltaResult<()> {
+fn validate_field_name(name: &str, cm_enabled: bool) -> KernelResult<()> {
     if name.is_empty() {
-        return Err(Error::generic("Column name cannot be empty"));
+        return Err(KernelError::generic("Column name cannot be empty"));
     }
     if cm_enabled {
         // Newlines break metadata serialization regardless of column mapping mode.
         if name.contains('\n') {
-            return Err(Error::generic(format!(
+            return Err(KernelError::generic(format!(
                 "Column name '{name}' contains a newline character, which is not allowed"
             )));
         }
@@ -196,7 +183,7 @@ fn validate_field_name(name: &str, cm_enabled: bool) -> DeltaResult<()> {
             .chars()
             .filter(|c| INVALID_PARQUET_CHARS.contains(c))
             .collect();
-        return Err(Error::generic(format!(
+        return Err(KernelError::generic(format!(
             "Column name '{name}' contains invalid character(s) {invalid:?} that are not \
              allowed in Parquet column names. \
              Enable column mapping to use special characters in column names."
@@ -208,148 +195,104 @@ fn validate_field_name(name: &str, cm_enabled: bool) -> DeltaResult<()> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use test_utils::assert_result_error_with_message;
 
     use super::*;
     use crate::schema::{
-        ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
+        schema, ArrayType, ColumnMetadataKey, DataType, MetadataValue, StructField, StructType,
     };
 
     // === Schema builders for test cases ===
 
     fn simple_schema() -> StructType {
-        StructType::new_unchecked(vec![
-            StructField::new("id", DataType::INTEGER, false),
-            StructField::new("name", DataType::STRING, true),
-        ])
+        schema! {
+            not_null "id": INTEGER,
+            nullable "name": STRING,
+        }
     }
 
     fn schema_with_underscores() -> StructType {
-        StructType::new_unchecked(vec![
-            StructField::new("col_1", DataType::INTEGER, false),
-            StructField::new("_private", DataType::STRING, true),
-            StructField::new("CamelCase123", DataType::LONG, false),
-        ])
+        schema! {
+            not_null "col_1": INTEGER,
+            nullable "_private": STRING,
+            not_null "CamelCase123": LONG,
+        }
     }
 
     fn schema_with_special_chars() -> StructType {
-        StructType::new_unchecked(vec![
-            StructField::new("my column", DataType::INTEGER, false),
-            StructField::new("col;name", DataType::STRING, true),
-        ])
+        schema! {
+            not_null "my column": INTEGER,
+            nullable "col;name": STRING,
+        }
     }
 
     fn schema_with_dot() -> StructType {
-        StructType::new_unchecked(vec![
-            StructField::new("a.b", DataType::INTEGER, false),
-            StructField::new("c", DataType::STRING, true),
-        ])
+        schema! {
+            not_null "a.b": INTEGER,
+            nullable "c": STRING,
+        }
     }
 
     fn schema_different_struct_children() -> StructType {
-        let inner_a =
-            StructType::new_unchecked(vec![StructField::new("child", DataType::INTEGER, false)]);
-        let inner_b =
-            StructType::new_unchecked(vec![StructField::new("CHILD", DataType::STRING, true)]);
-        StructType::new_unchecked(vec![
-            StructField::new("a", DataType::Struct(Box::new(inner_a)), false),
-            StructField::new("b", DataType::Struct(Box::new(inner_b)), false),
-        ])
+        schema! {
+            not_null "a": { not_null "child": INTEGER },
+            not_null "b": { nullable "CHILD": STRING },
+        }
     }
 
     fn schema_with_space() -> StructType {
-        StructType::new_unchecked(vec![StructField::new(
-            "my column",
-            DataType::INTEGER,
-            false,
-        )])
+        schema! { not_null "my column": INTEGER }
     }
 
     fn schema_with_semicolon() -> StructType {
-        StructType::new_unchecked(vec![StructField::new("col;name", DataType::INTEGER, false)])
+        schema! { not_null "col;name": INTEGER }
     }
 
     fn schema_with_newline() -> StructType {
-        StructType::new_unchecked(vec![StructField::new(
-            "col\nname",
-            DataType::INTEGER,
-            false,
-        )])
+        schema! { not_null "col\nname": INTEGER }
     }
 
     fn schema_with_empty_name() -> StructType {
-        StructType::new_unchecked(vec![StructField::new("", DataType::INTEGER, false)])
+        schema! { not_null "": INTEGER }
     }
 
     fn schema_nested_bad_char() -> StructType {
-        let inner = StructType::new_unchecked(vec![StructField::new(
-            "bad column",
-            DataType::INTEGER,
-            false,
-        )]);
-        StructType::new_unchecked(vec![StructField::new(
-            "parent",
-            DataType::Struct(Box::new(inner)),
-            false,
-        )])
+        schema! { not_null "parent": { not_null "bad column": INTEGER } }
     }
 
     fn schema_array_bad_char() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![StructField::new("bad col", DataType::INTEGER, false)]);
-        StructType::new_unchecked(vec![StructField::new(
-            "arr",
-            DataType::Array(Box::new(ArrayType::new(
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-            false,
-        )])
+        schema! { not_null "arr": [ nullable { not_null "bad col": INTEGER } ] }
     }
 
     fn schema_map_bad_char() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![StructField::new("bad;val", DataType::INTEGER, false)]);
-        StructType::new_unchecked(vec![StructField::new(
-            "m",
-            DataType::Map(Box::new(MapType::new(
-                DataType::STRING,
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-            false,
-        )])
+        schema! { not_null "m": { STRING => nullable { not_null "bad;val": INTEGER } } }
     }
 
     fn schema_top_level_dup() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![StructField::new("x", DataType::INTEGER, false)]);
+        let inner = StructType::new_unchecked(vec![StructField::not_null("x", DataType::INTEGER)]);
         StructType::new_unchecked(vec![
-            StructField::new("a", DataType::Struct(Box::new(inner)), false),
-            StructField::new("A", DataType::STRING, true),
+            StructField::not_null("a", inner),
+            StructField::nullable("A", DataType::STRING),
         ])
     }
 
     fn schema_array_dup() -> StructType {
         let inner = StructType::new_unchecked(vec![
-            StructField::new("x", DataType::INTEGER, false),
-            StructField::new("X", DataType::STRING, true),
+            StructField::not_null("x", DataType::INTEGER),
+            StructField::nullable("X", DataType::STRING),
         ]);
-        StructType::new_unchecked(vec![StructField::new(
+        StructType::new_unchecked(vec![StructField::not_null(
             "arr",
-            DataType::Array(Box::new(ArrayType::new(
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-            false,
+            ArrayType::new(inner, true),
         )])
     }
 
     fn schema_multi_bad() -> StructType {
-        StructType::new_unchecked(vec![
-            StructField::new("good", DataType::INTEGER, false),
-            StructField::new("bad column", DataType::STRING, true),
-            StructField::new("col;name", DataType::LONG, false),
-        ])
+        schema! {
+            not_null "good": INTEGER,
+            nullable "bad column": STRING,
+            not_null "col;name": LONG,
+        }
     }
 
     // === Helpers for building invariants metadata ===
@@ -370,47 +313,34 @@ mod tests {
     }
 
     fn schema_top_level_invariant() -> StructType {
-        StructType::new_unchecked(vec![
-            field_with_invariant("x", DataType::INTEGER, true),
-            StructField::new("y", DataType::INTEGER, true),
-        ])
+        schema! {
+            (field_with_invariant("x", DataType::INTEGER, true)),
+            nullable "y": INTEGER,
+        }
     }
 
     fn schema_nested_invariant() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![field_with_invariant("child", DataType::INTEGER, true)]);
-        StructType::new_unchecked(vec![StructField::new(
-            "parent",
-            DataType::Struct(Box::new(inner)),
-            true,
-        )])
+        schema! {
+            nullable "parent": {
+                (field_with_invariant("child", DataType::INTEGER, true)),
+            },
+        }
     }
 
     fn schema_array_nested_invariant() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![field_with_invariant("child", DataType::INTEGER, true)]);
-        StructType::new_unchecked(vec![StructField::new(
-            "arr",
-            DataType::Array(Box::new(ArrayType::new(
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-            true,
-        )])
+        schema! {
+            nullable "arr": [ nullable {
+                (field_with_invariant("child", DataType::INTEGER, true)),
+            } ],
+        }
     }
 
     fn schema_map_nested_invariant() -> StructType {
-        let inner =
-            StructType::new_unchecked(vec![field_with_invariant("child", DataType::INTEGER, true)]);
-        StructType::new_unchecked(vec![StructField::new(
-            "map",
-            DataType::Map(Box::new(MapType::new(
-                DataType::STRING,
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-            true,
-        )])
+        schema! {
+            nullable "map": { STRING => nullable {
+                (field_with_invariant("child", DataType::INTEGER, true)),
+            } },
+        }
     }
 
     // === Valid schemas ===
@@ -421,14 +351,112 @@ mod tests {
     #[case::special_chars_with_cm(schema_with_special_chars(), ColumnMappingMode::Name)]
     #[case::dot_in_name_with_cm(schema_with_dot(), ColumnMappingMode::Name)]
     #[case::different_struct_children(schema_different_struct_children(), ColumnMappingMode::None)]
+    #[case::empty_no_cm(schema! {}, ColumnMappingMode::None)]
+    #[case::empty_cm_name(schema! {}, ColumnMappingMode::Name)]
+    #[case::empty_cm_id(schema! {}, ColumnMappingMode::Id)]
     fn valid_schema_accepted(#[case] schema: StructType, #[case] cm: ColumnMappingMode) {
-        assert!(validate_schema(&schema, cm).is_ok());
+        assert!(validate_schema(&schema, cm, false /* cdf_enabled */).is_ok());
+    }
+
+    #[rstest]
+    #[case::ordinary(schema! { nullable "value": STRING })]
+    #[case::nested(schema! {
+        nullable "nested": {
+            nullable "_change_type": STRING,
+            nullable "_commit_version": LONG,
+            nullable "_commit_timestamp": TIMESTAMP,
+        },
+    })]
+    #[case::nested_physical(schema! {
+        nullable "nested": {
+            (StructField::nullable("value", DataType::STRING).with_metadata([
+                (ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), "_change_type"),
+            ])),
+        },
+    })]
+    #[case::physical_commit_metadata(schema! {
+        (StructField::nullable("version", DataType::LONG).with_metadata([
+            (ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), "_commit_version"),
+        ])),
+        (StructField::nullable("timestamp", DataType::TIMESTAMP).with_metadata([
+            (ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), "_commit_timestamp"),
+        ])),
+    })]
+    fn non_reserved_cdf_column_names_accepted(
+        #[case] schema: StructType,
+        #[values(
+            ColumnMappingMode::None,
+            ColumnMappingMode::Name,
+            ColumnMappingMode::Id
+        )]
+        cm: ColumnMappingMode,
+    ) {
+        validate_schema(&schema, cm, true /* cdf_enabled */).unwrap();
+    }
+
+    #[rstest]
+    #[case::cdf_enabled(true, Some("reserved for Change Data Feed"))]
+    #[case::cdf_disabled(false, None)]
+    fn reserved_cdf_column_names_rejected_when_cdf_enabled(
+        #[case] cdf_enabled: bool,
+        #[case] expected_error: Option<&str>,
+        #[values(
+            "_change_type",
+            "_commit_version",
+            "_commit_timestamp",
+            "_CHANGE_TYPE",
+            "_COMMIT_VERSION",
+            "_COMMIT_TIMESTAMP",
+            "_Change_Type",
+            "_Commit_Version",
+            "_Commit_Timestamp"
+        )]
+        name: &str,
+        #[values(
+            ColumnMappingMode::None,
+            ColumnMappingMode::Name,
+            ColumnMappingMode::Id
+        )]
+        cm: ColumnMappingMode,
+    ) {
+        let schema = schema! { (StructField::nullable(name, DataType::STRING)) };
+        let result = validate_schema(&schema, cm, cdf_enabled);
+        if let Some(expected_error) = expected_error {
+            assert_result_error_with_message(result, expected_error);
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[rstest]
+    #[case::name_cdf_enabled(ColumnMappingMode::Name, true, Some("has physical name"))]
+    #[case::id_cdf_enabled(ColumnMappingMode::Id, true, Some("has physical name"))]
+    #[case::none_cdf_enabled(ColumnMappingMode::None, true, None)]
+    #[case::name_cdf_disabled(ColumnMappingMode::Name, false, None)]
+    #[case::id_cdf_disabled(ColumnMappingMode::Id, false, None)]
+    #[case::none_cdf_disabled(ColumnMappingMode::None, false, None)]
+    fn reserved_cdf_physical_name_rejected_when_mapping_and_cdf_enabled(
+        #[case] cm: ColumnMappingMode,
+        #[case] cdf_enabled: bool,
+        #[case] expected_error: Option<&str>,
+        #[values("_change_type", "_CHANGE_TYPE", "_Change_Type")] physical_name: &str,
+    ) {
+        let schema = schema! {
+            (StructField::nullable("value", DataType::STRING).with_metadata([
+                (ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(), physical_name),
+            ])),
+        };
+        let result = validate_schema(&schema, cm, cdf_enabled);
+        if let Some(expected_error) = expected_error {
+            assert_result_error_with_message(result, expected_error);
+        } else {
+            result.unwrap();
+        }
     }
 
     // === Invalid schemas ===
 
     #[rstest]
-    #[case::empty_schema(StructType::new_unchecked(vec![]), ColumnMappingMode::None, &["cannot be empty"])]
     #[case::space_without_cm(schema_with_space(), ColumnMappingMode::None, &["invalid character"])]
     #[case::semicolon_without_cm(schema_with_semicolon(), ColumnMappingMode::None, &["invalid character"])]
     #[case::newline_with_cm(schema_with_newline(), ColumnMappingMode::Name, &["newline"])]
@@ -444,7 +472,7 @@ mod tests {
         #[case] cm: ColumnMappingMode,
         #[case] expected_errs: &[&str],
     ) {
-        let result = validate_schema(&schema, cm);
+        let result = validate_schema(&schema, cm, false /* cdf_enabled */);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         for expected in expected_errs {
@@ -463,7 +491,11 @@ mod tests {
     #[case::array_nested(schema_array_nested_invariant(), "arr.child")]
     #[case::map_nested(schema_map_nested_invariant(), "map.child")]
     fn invariants_metadata_rejected(#[case] schema: StructType, #[case] expected_path: &str) {
-        let result = validate_schema(&schema, ColumnMappingMode::None);
+        let result = validate_schema(
+            &schema,
+            ColumnMappingMode::None,
+            false, /* cdf_enabled */
+        );
         let err = result.expect_err("expected delta.invariants metadata rejection");
         let msg = err.to_string();
         assert!(
@@ -474,110 +506,5 @@ mod tests {
             msg.contains(expected_path),
             "Expected path '{expected_path}' in error, got: {msg}"
         );
-    }
-
-    // === LegacyNestedIdsVisitor: parquet.field.nested.ids detection ===
-
-    #[rstest]
-    #[case::clean_schema(simple_schema(), None)]
-    #[case::column_mapping_nested_id_key_only(schema_with_good_nested_ids(), None)]
-    #[case::top_level_legacy(schema_with_legacy_at("top"), Some("top".to_string()))]
-    #[case::nested_struct_legacy(schema_struct_with_legacy_at_inner(), Some("parent.inner".to_string()))]
-    #[case::array_struct_legacy(schema_array_struct_with_legacy_at_inner(), Some("arr.inner".to_string()))]
-    #[case::map_value_struct_legacy(schema_map_value_struct_with_legacy_at_inner(), Some("m.inner".to_string()))]
-    #[case::first_offender_wins(schema_two_legacy_fields(), Some("a".to_string()))]
-    fn legacy_nested_ids_visitor_finds_first_offender(
-        #[case] schema: StructType,
-        #[case] expected: Option<String>,
-    ) {
-        let mut v = LegacyNestedIdsVisitor {
-            path: vec![],
-            offender: None,
-        };
-        v.transform_struct(&schema);
-        assert_eq!(v.offender, expected);
-    }
-
-    fn field_with_metadata(name: &str, dtype: DataType, key: &str) -> StructField {
-        let mut f = StructField::nullable(name, dtype);
-        f.metadata.insert(
-            key.to_string(),
-            MetadataValue::Other(serde_json::json!({ "x.element": 1 })),
-        );
-        f
-    }
-
-    fn schema_with_good_nested_ids() -> StructType {
-        StructType::new_unchecked(vec![field_with_metadata(
-            "x",
-            DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-            ColumnMetadataKey::ColumnMappingNestedIds.as_ref(),
-        )])
-    }
-
-    fn schema_with_legacy_at(name: &str) -> StructType {
-        StructType::new_unchecked(vec![field_with_metadata(
-            name,
-            DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-            ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-        )])
-    }
-
-    fn schema_struct_with_legacy_at_inner() -> StructType {
-        let inner = StructType::new_unchecked(vec![field_with_metadata(
-            "inner",
-            DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-            ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-        )]);
-        StructType::new_unchecked(vec![StructField::nullable(
-            "parent",
-            DataType::Struct(Box::new(inner)),
-        )])
-    }
-
-    fn schema_array_struct_with_legacy_at_inner() -> StructType {
-        let inner = StructType::new_unchecked(vec![field_with_metadata(
-            "inner",
-            DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-            ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-        )]);
-        StructType::new_unchecked(vec![StructField::nullable(
-            "arr",
-            DataType::Array(Box::new(ArrayType::new(
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-        )])
-    }
-
-    fn schema_map_value_struct_with_legacy_at_inner() -> StructType {
-        let inner = StructType::new_unchecked(vec![field_with_metadata(
-            "inner",
-            DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-            ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-        )]);
-        StructType::new_unchecked(vec![StructField::nullable(
-            "m",
-            DataType::Map(Box::new(MapType::new(
-                DataType::STRING,
-                DataType::Struct(Box::new(inner)),
-                true,
-            ))),
-        )])
-    }
-
-    fn schema_two_legacy_fields() -> StructType {
-        StructType::new_unchecked(vec![
-            field_with_metadata(
-                "a",
-                DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-                ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-            ),
-            field_with_metadata(
-                "b",
-                DataType::Array(Box::new(ArrayType::new(DataType::INTEGER, true))),
-                ColumnMetadataKey::ParquetFieldNestedIds.as_ref(),
-            ),
-        ])
     }
 }

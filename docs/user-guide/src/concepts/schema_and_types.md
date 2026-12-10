@@ -25,15 +25,17 @@ The `DataType` enum represents all types supported by the Delta protocol:
 | `DataType::TIMESTAMP` | N/A | Microsecond precision, adjusted to UTC |
 | `DataType::TIMESTAMP_NTZ` | N/A | Microsecond precision, no timezone |
 
+Both timestamp types are microsecond precision. A Parquet file can store timestamps at a coarser physical precision, such as millisecond, when it was written by a non-kernel writer. Kernel always expects microsecond values, so the reader must rescale them to microseconds. The default engine does this for you. If you implement your own engine, your handlers must perform this conversion themselves when reading both data files and metadata, such as checkpoint statistics.
+
 #### Decimal
 
 Decimals have a precision (1 to 38 inclusive) and a scale (0 to precision inclusive):
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::DeltaResult;
+# use delta_kernel::KernelResult;
 # use delta_kernel::schema::DataType;
-# fn main() -> DeltaResult<()> {
+# fn main() -> KernelResult<()> {
 let price_type = DataType::decimal(18, 2)?;
 # Ok(())
 # }
@@ -75,8 +77,8 @@ A named collection of fields (see [Schemas](#schemas) below). Structs can be nes
 ```rust,no_run
 # extern crate delta_kernel;
 # use delta_kernel::schema::{DataType, StructField, StructType};
-# use delta_kernel::DeltaResult;
-# fn main() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn main() -> KernelResult<()> {
 let address_type = StructType::try_new([
     StructField::nullable("street", DataType::STRING),
     StructField::nullable("city", DataType::STRING),
@@ -111,9 +113,9 @@ aliases `Schema` and `SchemaRef` (`Arc<StructType>`) are used throughout the API
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::DeltaResult;
+# use delta_kernel::KernelResult;
 # use delta_kernel::schema::{DataType, StructField, StructType};
-# fn main() -> DeltaResult<()> {
+# fn main() -> KernelResult<()> {
 let schema = StructType::try_new([
     StructField::not_null("id", DataType::LONG),
     StructField::nullable("name", DataType::STRING),
@@ -130,9 +132,9 @@ let schema = StructType::try_new([
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::DeltaResult;
+# use delta_kernel::KernelResult;
 # use delta_kernel::schema::{DataType, StructField, StructType};
-# fn main() -> DeltaResult<()> {
+# fn main() -> KernelResult<()> {
 let schema = StructType::builder()
     .add_field(StructField::not_null("id", DataType::LONG))
     .add_field(StructField::nullable("name", DataType::STRING))
@@ -189,7 +191,7 @@ let id = StructField::not_null("id", DataType::LONG);
 let name = StructField::nullable("name", DataType::STRING);
 
 // Field with explicit nullability
-let score = StructField::new("score", DataType::DOUBLE, true);
+let score = StructField::nullable("score", DataType::DOUBLE);
 ```
 
 ### Field metadata
@@ -210,10 +212,11 @@ Every `Snapshot` exposes the table's schema:
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn main() -> DeltaResult<()> {
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::{KernelResult, Snapshot};
+# fn main() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let snapshot = Snapshot::builder_for(url).build(&engine)?;

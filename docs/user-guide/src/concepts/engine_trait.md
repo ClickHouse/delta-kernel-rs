@@ -44,6 +44,8 @@ write commit and checkpoint files.
 | `put(path, data, overwrite)` | Write raw bytes to a path (fails if `overwrite` is false and file exists) |
 | `head(path)` | Get file metadata (size, modification time) without reading content |
 
+Storage listing and byte reads also have cancellation-aware variants described below.
+
 ### JsonHandler
 
 Reads and writes JSON. Kernel uses this for Delta log commits (the `_delta_log/*.json`
@@ -54,7 +56,8 @@ files themselves are parquet and are read by the `ParquetHandler` below.
 |--------|---------|
 | `parse_json(strings, schema)` | Parse JSON strings into columnar `EngineData` |
 | `read_json_files(files, schema, predicate)` | Read JSON files and return `EngineData` (predicate is an optional hint) |
-| `write_json_file(path, data, overwrite)` | Atomically write a stream of `FilteredEngineData` rows as a newline-delimited JSON file (one JSON object per row, nulls omitted) |
+| `read_json_files_with_cancellation(files, schema, predicate, token)` | As above, but a cooperative engine can abandon the read when `token` fires. Optional to override — see [Cancellation](#cancellation) |
+| `write_json_file(path, data, overwrite)` | Atomically write a stream of `FilteredEngineData` rows as a newline-delimited JSON file (one JSON object per row, nulls omitted) and return its exact serialized byte size |
 
 ### ParquetHandler
 
@@ -64,11 +67,44 @@ checkpoint sidecars) and for reading data files during scans.
 | Method | Purpose |
 |--------|---------|
 | `read_parquet_files(files, schema, predicate)` | Read Parquet files into `EngineData` |
+| `read_parquet_files_with_cancellation(files, schema, predicate, token)` | As above, but a cooperative engine can abandon the read when `token` fires — see [Cancellation](#cancellation) |
 | `write_parquet_file(url, data)` | Write a stream of `EngineData` batches as a single Parquet file at the given URL |
 | `read_parquet_footer(file)` | Read file footer metadata (schema, field IDs) without reading data |
+| `read_parquet_footer_with_cancellation(file, token)` | As above, but a cooperative engine can abandon the footer read when `token` fires — see [Cancellation](#cancellation) |
 
 The Parquet handler also supports metadata columns (row index, file path) and field-ID-based
 column matching for column mapping.
+
+### Cancellation
+
+Reading the Delta log for a large table can touch many commit and checkpoint files, and a
+connector often wants to abandon that work when the request behind it goes away — a cancelled
+query, a dropped RPC, a closed session. Kernel supports this cooperatively through an optional
+[`CancellationToken`] that a caller attaches to a scan (see
+[Advanced reads with scan_metadata()](../reading/scan_metadata.md#cancelling-a-scan)).
+
+Cancellation-aware handlers respond at two boundaries:
+
+- **Before starting or pulling work.** Cancellation-aware handler methods check the token before
+  starting. Their iterator-producing defaults also check before each pull, preventing new I/O from
+  being triggered after cancellation.
+
+- **In flight.** An Engine can additionally interrupt I/O already in flight. This matters when
+  one request may otherwise block for a noticeable time.
+
+These variants are optional. Their default implementations return early if the token is already
+cancelled and otherwise delegate to their plain versions so that an existing handler keeps working
+unchanged and simply doesn't interrupt mid-read. Cancellation can race with successful completion,
+so a request already in flight may complete normally. Custom cancellation-aware handler
+implementations own this behavior because Kernel does not add another polling layer around their
+iterators.
+
+For how to implement the cancellation-aware variants, see
+[Implementing the Engine Trait](../connector/implementing_engine.md#cancellation-aware-reads).
+The public API defines the full [Engine operation cancellation contract].
+
+[`CancellationToken`]: https://docs.rs/delta_kernel/latest/delta_kernel/cancellation/trait.CancellationToken.html
+[Engine operation cancellation contract]: https://docs.rs/delta_kernel/latest/delta_kernel/cancellation/index.html#engine-operation-contract
 
 ### EvaluationHandler
 
@@ -80,7 +116,6 @@ mapping).
 |--------|---------|
 | `new_expression_evaluator(schema, expr, output_type)` | Create a reusable evaluator for an expression |
 | `new_predicate_evaluator(schema, predicate)` | Create a reusable evaluator for a boolean predicate |
-| `null_row(output_schema)` | Create a single-row, all-null `EngineData` with the given schema |
 | `create_many(schema, rows)` | Create a multi-row `EngineData` from scalar values |
 
 The expression and predicate evaluators are reusable objects that you can call repeatedly on
@@ -99,11 +134,12 @@ To construct one, create an object store and pass it to the builder:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # extern crate url;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 let url = url::Url::parse("file:///path/to/table")?;
 let store = store_from_url(&url)?;
 let engine = DefaultEngine::builder(store).build();
@@ -120,7 +156,7 @@ let engine_data = engine
 ```
 
 This is not part of the `Engine` trait itself. It's a helper on `DefaultEngine` that
-orchestrates the lower-level `ParquetHandler` methods with a `WriteContext` (write directory,
+orchestrates the lower-level `ParquetHandler` methods with a `BoundWriteContext` (write directory,
 schema, stats columns, partition values).
 
 ## Configuring the Default Engine
@@ -162,7 +198,7 @@ running a single-threaded Tokio runtime. All async work is dispatched to that th
 channel.
 
 ```rust,ignore
-use delta_kernel::engine::default::executor::tokio::TokioBackgroundExecutor;
+use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 
 let executor = TokioBackgroundExecutor::new();
 ```
@@ -185,7 +221,7 @@ flavors.
 a web server or a query engine), pass its handle so Kernel's I/O shares the same thread pool:
 
 ```rust,ignore
-use delta_kernel::engine::default::executor::tokio::TokioMultiThreadExecutor;
+use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 
 let handle = tokio::runtime::Handle::current();
 let executor = TokioMultiThreadExecutor::new(handle);

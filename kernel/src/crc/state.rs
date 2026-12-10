@@ -5,10 +5,18 @@
 //! invalid reads unrepresentable: the compiler prevents reading an absolute count from a
 //! degraded state because the field does not exist there.
 //!
-//! Today this module hosts [`FileStatsState`]; follow-up PRs add `DomainMetadataState` and
-//! `SetTransactionState` (Complete / Partial variants).
+//! - [`FileStatsState`] tracks file-stat validity (Complete / Indeterminate).
+//! - [`DomainMetadataState`] tracks domain-metadata completeness (Complete / Partial).
+//! - [`SetTransactionState`] tracks set-transaction completeness (Complete / Partial).
+
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
+use delta_kernel_derive::internal_api;
 
 use super::file_stats::FileStats;
+use crate::actions::{DomainMetadata, SetTransaction};
+use crate::{KernelError, KernelResult};
 
 /// The state of file statistics for a CRC.
 ///
@@ -61,6 +69,184 @@ impl FileStatsState {
 impl Default for FileStatsState {
     fn default() -> Self {
         Self::Complete(FileStats::default())
+    }
+}
+
+// ============================================================================
+// Domain metadata state
+// ============================================================================
+
+/// The completeness state of cached domain metadata in a CRC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainMetadataState {
+    /// The CRC file had the `domainMetadata` field (possibly as an empty array). The map
+    /// is the full set of active (non-removed) domains at this version; a domain not in the
+    /// map does not exist.
+    Complete(HashMap<String, DomainMetadata>),
+
+    /// The CRC file did not have the `domainMetadata` field, so the full active-domain set is
+    /// unknown. Hits in the map are authoritative (definitely present at this version); misses
+    /// are NOT (the domain may exist in a commit the CRC did not account for), so a miss requires
+    /// a further log scan. The map is empty for a stale CRC that was not incrementally replayed,
+    /// and populated when incremental CRC replay folds in the commits after it.
+    Partial(HashMap<String, DomainMetadata>),
+}
+
+impl Default for DomainMetadataState {
+    fn default() -> Self {
+        Self::Partial(HashMap::new())
+    }
+}
+
+impl DomainMetadataState {
+    /// Builds complete state, rejecting tombstones and duplicate domains.
+    #[internal_api]
+    pub(crate) fn try_complete(
+        values: impl IntoIterator<Item = DomainMetadata>,
+    ) -> KernelResult<Self> {
+        Ok(Self::Complete(domain_metadata_map(values, true)?))
+    }
+
+    /// Builds partial state, rejecting duplicate domains.
+    #[internal_api]
+    pub(crate) fn try_partial(
+        values: impl IntoIterator<Item = DomainMetadata>,
+    ) -> KernelResult<Self> {
+        Ok(Self::Partial(domain_metadata_map(values, false)?))
+    }
+}
+
+fn domain_metadata_map(
+    values: impl IntoIterator<Item = DomainMetadata>,
+    reject_tombstones: bool,
+) -> KernelResult<HashMap<String, DomainMetadata>> {
+    let values = values.into_iter();
+    let mut result = HashMap::with_capacity(values.size_hint().0);
+    for value in values {
+        let domain = value.domain().to_string();
+        if reject_tombstones && value.is_removed() {
+            return Err(KernelError::generic(format!(
+                "complete CRC state contains domain-metadata tombstone for {domain}"
+            )));
+        }
+        match result.entry(domain) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            Entry::Occupied(entry) => {
+                return Err(KernelError::generic(format!(
+                    "CRC state contains duplicate domain {}",
+                    entry.key()
+                )));
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::panic)]
+impl DomainMetadataState {
+    /// Test-only: returns the map if `Complete`, panics otherwise.
+    pub fn expect_complete(&self) -> &HashMap<String, DomainMetadata> {
+        match self {
+            Self::Complete(map) => map,
+            other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    /// Test-only: returns the map if `Partial`, panics otherwise.
+    pub fn expect_partial(&self) -> &HashMap<String, DomainMetadata> {
+        match self {
+            Self::Partial(map) => map,
+            other => panic!("expected Partial, got {other:?}"),
+        }
+    }
+}
+
+// ============================================================================
+// Set transaction state
+// ============================================================================
+
+/// The completeness state of cached set transactions in a CRC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetTransactionState {
+    /// The CRC file had the `setTransactions` field (possibly as an empty array). The map is
+    /// the full set of active transactions at this version; an `app_id` not in the map has no
+    /// active transaction.
+    Complete(HashMap<String, SetTransaction>),
+
+    /// The CRC file did not have the `setTransactions` field. The map starts empty and gets
+    /// populated by incremental CRC replay over the JSON commits after the latest stale CRC.
+    /// Hits are authoritative (definitely present at this version); misses are NOT
+    /// (the app_id may have a transaction in older commits), so callers must do a further log
+    /// scan.
+    Partial(HashMap<String, SetTransaction>),
+}
+
+impl Default for SetTransactionState {
+    fn default() -> Self {
+        Self::Partial(HashMap::new())
+    }
+}
+
+impl SetTransactionState {
+    /// Builds complete state, rejecting duplicate application IDs.
+    #[internal_api]
+    pub(crate) fn try_complete(
+        values: impl IntoIterator<Item = SetTransaction>,
+    ) -> KernelResult<Self> {
+        Ok(Self::Complete(transaction_map(values)?))
+    }
+
+    /// Builds partial state, rejecting duplicate application IDs.
+    #[internal_api]
+    pub(crate) fn try_partial(
+        values: impl IntoIterator<Item = SetTransaction>,
+    ) -> KernelResult<Self> {
+        Ok(Self::Partial(transaction_map(values)?))
+    }
+}
+
+fn transaction_map(
+    values: impl IntoIterator<Item = SetTransaction>,
+) -> KernelResult<HashMap<String, SetTransaction>> {
+    let values = values.into_iter();
+    let mut result = HashMap::with_capacity(values.size_hint().0);
+    for value in values {
+        let app_id = value.app_id.clone();
+        match result.entry(app_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            Entry::Occupied(entry) => {
+                return Err(KernelError::generic(format!(
+                    "CRC state contains duplicate transaction application id {}",
+                    entry.key()
+                )));
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::panic)]
+impl SetTransactionState {
+    /// Test-only: returns the map if `Complete`, panics otherwise.
+    pub fn expect_complete(&self) -> &HashMap<String, SetTransaction> {
+        match self {
+            Self::Complete(map) => map,
+            other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    /// Test-only: returns the map if `Partial`, panics otherwise.
+    pub fn expect_partial(&self) -> &HashMap<String, SetTransaction> {
+        match self {
+            Self::Partial(map) => map,
+            other => panic!("expected Partial, got {other:?}"),
+        }
     }
 }
 
@@ -121,5 +307,47 @@ mod tests {
                 file_size_histogram: None,
             })
         );
+    }
+
+    // ===== DomainMetadataState =====
+
+    #[test]
+    fn dm_state_default_is_empty_partial() {
+        assert_eq!(
+            DomainMetadataState::default(),
+            DomainMetadataState::Partial(HashMap::new())
+        );
+    }
+
+    #[test]
+    fn partial_domain_metadata_preserves_tombstones_and_rejects_duplicates() {
+        let tombstone = DomainMetadata::remove("domain".to_string(), "{}".to_string());
+        let state = DomainMetadataState::try_partial([tombstone]).unwrap();
+        assert!(state.expect_partial()["domain"].is_removed());
+
+        let domains = [
+            DomainMetadata::new("domain".to_string(), "{}".to_string()),
+            DomainMetadata::new("domain".to_string(), "{}".to_string()),
+        ];
+        assert!(DomainMetadataState::try_partial(domains).is_err());
+    }
+
+    // ===== SetTransactionState =====
+
+    #[test]
+    fn set_txn_state_default_is_empty_partial() {
+        assert_eq!(
+            SetTransactionState::default(),
+            SetTransactionState::Partial(HashMap::new())
+        );
+    }
+
+    #[test]
+    fn partial_set_transactions_reject_duplicates() {
+        let transactions = [
+            SetTransaction::new("app".to_string(), 1, None),
+            SetTransaction::new("app".to_string(), 2, None),
+        ];
+        assert!(SetTransactionState::try_partial(transactions).is_err());
     }
 }

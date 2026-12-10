@@ -18,12 +18,13 @@ The easiest way to write a checkpoint is the convenience method on `Snapshot`:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::snapshot::CheckpointWriteResult;
-# use delta_kernel::{DeltaResult, Snapshot};
-# fn main() -> DeltaResult<()> {
+# use delta_kernel::{KernelResult, Snapshot};
+# fn main() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let snapshot = Snapshot::builder_for(url).build(&engine)?;
@@ -37,7 +38,7 @@ match result {
 ```
 
 `checkpoint()` takes a `&SnapshotRef` (i.e., `&Arc<Snapshot>`) and returns a
-`DeltaResult<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
+`KernelResult<(CheckpointWriteResult, SnapshotRef)>`. The returned `SnapshotRef` reflects
 the new checkpoint when `Written`, or the original snapshot when `AlreadyExists`.
 
 This method handles everything in one call: reads the log, reconciles actions, writes the
@@ -55,7 +56,7 @@ snapshot gives you a checkpoint-ready `SnapshotRef`:
 
 ```rust,ignore
 let committed = match txn.commit(&engine)? {
-    CommitResult::CommittedTransaction(c) => c,
+    CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
 
@@ -67,16 +68,16 @@ if let Some(snapshot) = committed.post_commit_snapshot() {
 > [!WARNING]
 > For catalog-managed tables, you must
 > [publish](../catalog_managed/writing.md) the commit before checkpointing.
-> `create_checkpoint_writer()` returns an error if the snapshot is not published.
+> `create_checkpoint_writer(&engine)` returns an error if the snapshot is not published.
 
 ## The custom path: `CheckpointWriter`
 
 If you need control over how the checkpoint file is written, use the lower-level
-`CheckpointWriter` API. `create_checkpoint_writer()` consumes an `Arc<Snapshot>`:
+`CheckpointWriter` API. `create_checkpoint_writer(&engine)` consumes an `Arc<Snapshot>`:
 
 ```rust,ignore
 // 1. Create a CheckpointWriter from a snapshot (consumes the Arc<Snapshot>)
-let writer = snapshot.create_checkpoint_writer()?;
+let writer = snapshot.create_checkpoint_writer(&engine)?;
 
 // 2. Get the path where the checkpoint should be written
 let checkpoint_path = writer.checkpoint_path()?;
@@ -97,7 +98,7 @@ let file_meta = engine.storage_handler().head(&checkpoint_path)?;
 // 6. Build LastCheckpointHintStats from the now-exhausted iterator state.
 //    Use 0 for num_sidecars on V1 checkpoints or V2 checkpoints without sidecars.
 let state = Arc::into_inner(state)
-    .ok_or_else(|| Error::internal_error("checkpoint state Arc still has other references"))?;
+    .ok_or_else(|| KernelError::internal_error("checkpoint state Arc still has other references"))?;
 let last_checkpoint_stats = LastCheckpointHintStats::from_reconciliation_state(
     state,
     file_meta.size,
@@ -144,7 +145,7 @@ The typical pattern is to check `commits_since_checkpoint` against the table's
 
 ```rust,ignore
 let committed = match txn.commit(&engine)? {
-    CommitResult::CommittedTransaction(c) => c,
+    CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
 

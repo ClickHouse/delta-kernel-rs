@@ -21,7 +21,7 @@ written or already existed.
 use delta_kernel::snapshot::ChecksumWriteResult;
 
 let committed = match txn.commit(&engine)? {
-    CommitResult::CommittedTransaction(c) => c,
+    CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
 
@@ -41,7 +41,7 @@ writers must not overwrite existing checksum files.
 
 ## ChecksumWriteResult
 
-The return type is `DeltaResult<(ChecksumWriteResult, SnapshotRef)>`:
+The return type is `KernelResult<(ChecksumWriteResult, SnapshotRef)>`:
 
 | Variant | Meaning |
 |---------|---------|
@@ -55,7 +55,7 @@ publishing) so that downstream code sees the CRC file.
 > `write_checksum()` currently requires a post-commit snapshot with
 > pre-computed CRC information in memory. Calling it on a snapshot loaded from
 > disk (without a pre-computed CRC) returns an
-> `Error::ChecksumWriteUnsupported` error. In practice, this means you call
+> `KernelError::ChecksumWriteUnsupported` error. In practice, this means you call
 > `write_checksum()` on the snapshot returned by
 > `CommittedTransaction::post_commit_snapshot()`.
 
@@ -66,7 +66,7 @@ checkpoint:
 
 ```rust,ignore
 let committed = match txn.commit(&engine)? {
-    CommitResult::CommittedTransaction(c) => c,
+    CommitResult::Committed(c) => c,
     _ => panic!("unexpected result"),
 };
 
@@ -96,19 +96,19 @@ configured interval.
 
 When Kernel loads a snapshot whose version has a CRC file, it parses the
 checksum's table-level statistics and caches them on the snapshot. Call
-`Snapshot::get_file_stats_if_loaded()` to read them back:
+`Snapshot::get_file_stats_if_present()` to read them back:
 
 ```rust,ignore
-if let Some(stats) = snapshot.get_file_stats_if_loaded() {
+if let Some(stats) = snapshot.get_file_stats_if_present() {
     println!("num files:        {}", stats.num_files);
     println!("table size bytes: {}", stats.table_size_bytes);
 }
 ```
 
-`get_file_stats_if_loaded()` returns `None` when no CRC file was loaded for
-this snapshot's version. It never triggers a CRC read. It only returns stats
-that were already materialized during snapshot construction, so the call is
-cheap and always synchronous.
+`get_file_stats_if_present()` returns `None` when this snapshot has no CRC at
+its version. It never triggers a CRC read. It only returns stats that were
+already materialized during snapshot construction, so the call is cheap and
+always synchronous.
 
 ### File size histogram
 
@@ -117,7 +117,7 @@ Kernel exposes it alongside the scalar totals. The histogram groups the
 snapshot's live files into size bins:
 
 ```rust,ignore
-if let Some(stats) = snapshot.get_file_stats_if_loaded() {
+if let Some(stats) = snapshot.get_file_stats_if_present() {
     if let Some(histogram) = &stats.file_size_histogram {
         for ((bin_start, count), bytes) in histogram
             .sorted_bin_boundaries
@@ -138,7 +138,7 @@ did not populate it.
 
 Use these stats for lightweight planning (cost estimation, compaction
 heuristics, monitoring) without replaying the log. When
-`get_file_stats_if_loaded()` returns `None`, either fall back to aggregating
+`get_file_stats_if_present()` returns `None`, either fall back to aggregating
 `ScanFile.size` and `ScanFile.stats` via `visit_scan_files`, or write a CRC
 file on the next commit so subsequent snapshots have stats available.
 

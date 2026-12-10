@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use delta_kernel::arrow::array::{
     ArrayRef, BinaryArray, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
 };
@@ -10,10 +11,10 @@ use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::{column_expr, ColumnName};
-use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType};
+use delta_kernel::expressions::{col, lit, ColumnName};
+use delta_kernel::schema::{schema_ref, DataType, StructType};
 use delta_kernel::table_features::{get_any_level_column_physical_name, ColumnMappingMode};
-use delta_kernel::{Expression as Expr, Predicate as Pred, Snapshot};
+use delta_kernel::{Predicate as Pred, Snapshot};
 use test_utils::{
     create_table_and_load_snapshot, read_actions_from_commit, test_table_setup,
     test_table_setup_mt, write_batch_to_table,
@@ -130,22 +131,12 @@ async fn test_write_stats_for_complex_type_columns(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let schema = Arc::new(StructType::try_new(vec![
-        StructField::nullable("id", DataType::LONG),
-        StructField::nullable(
-            "tags",
-            DataType::Array(Box::new(ArrayType::new(DataType::STRING, true))),
-        ),
-        StructField::nullable(
-            "props",
-            DataType::Map(Box::new(MapType::new(
-                DataType::STRING,
-                DataType::LONG,
-                true,
-            ))),
-        ),
-        StructField::nullable("v", DataType::unshredded_variant()),
-    ])?);
+    let schema = schema_ref! {
+        nullable "id": LONG,
+        nullable "tags": [ nullable STRING ],
+        nullable "props": { STRING => nullable LONG },
+        nullable "v": (DataType::unshredded_variant()),
+    };
 
     let mode_str = match cm_mode {
         ColumnMappingMode::None => "none",
@@ -199,24 +190,24 @@ async fn test_write_stats_for_complex_type_columns(
             .expect("add action should have stats"),
     )?;
 
-    assert_eq!(stats["numRecords"], 3);
+    assert_eq!(stats[NUM_RECORDS], 3);
 
     // nullCount should be present for all columns including array, map, and variant
-    assert_eq!(stats["nullCount"][&id_phys], 0);
-    assert_eq!(stats["nullCount"][&tags_phys], 1);
-    assert_eq!(stats["nullCount"][&props_phys], 1);
-    assert_eq!(stats["nullCount"][&v_phys], 1);
+    assert_eq!(stats[NULL_COUNT][&id_phys], 0);
+    assert_eq!(stats[NULL_COUNT][&tags_phys], 1);
+    assert_eq!(stats[NULL_COUNT][&props_phys], 1);
+    assert_eq!(stats[NULL_COUNT][&v_phys], 1);
 
     // minValues/maxValues should have id but NOT complex types
-    assert!(stats["minValues"][&id_phys].is_number());
-    assert!(stats["maxValues"][&id_phys].is_number());
+    assert!(stats[MIN_VALUES][&id_phys].is_number());
+    assert!(stats[MAX_VALUES][&id_phys].is_number());
     for col in [&tags_phys, &props_phys, &v_phys] {
         assert!(
-            stats["minValues"].get(col).is_none(),
+            stats[MIN_VALUES].get(col).is_none(),
             "minValues should not contain {col}"
         );
         assert!(
-            stats["maxValues"].get(col).is_none(),
+            stats[MAX_VALUES].get(col).is_none(),
             "maxValues should not contain {col}"
         );
     }
@@ -239,7 +230,7 @@ async fn test_write_stats_for_complex_type_columns(
     // Data skipping should skip file 1 entirely and return only file 2's rows.
     let scan = scan_snapshot
         .scan_builder()
-        .with_predicate(Arc::new(Pred::gt(column_expr!("id"), Expr::literal(5_i64))))
+        .with_predicate(Arc::new(Pred::gt(col!("id"), lit(5_i64))))
         .build()?;
     let batches: Vec<RecordBatch> = scan
         .execute(engine.clone())?
@@ -284,27 +275,14 @@ async fn test_write_stats_nested_complex_types_respect_column_limit(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let schema = Arc::new(StructType::try_new(vec![
-        StructField::nullable("id", DataType::LONG),
-        StructField::nullable(
-            "data",
-            DataType::try_struct_type(vec![
-                StructField::nullable("name", DataType::STRING),
-                StructField::nullable(
-                    "tags",
-                    DataType::Array(Box::new(ArrayType::new(DataType::STRING, true))),
-                ),
-                StructField::nullable(
-                    "props",
-                    DataType::Map(Box::new(MapType::new(
-                        DataType::STRING,
-                        DataType::LONG,
-                        true,
-                    ))),
-                ),
-            ])?,
-        ),
-    ])?);
+    let schema = schema_ref! {
+        nullable "id": LONG,
+        nullable "data": {
+            nullable "name": STRING,
+            nullable "tags": [ nullable STRING ],
+            nullable "props": { STRING => nullable LONG },
+        },
+    };
 
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
@@ -404,23 +382,23 @@ async fn test_write_stats_nested_complex_types_respect_column_limit(
             .expect("add action should have stats"),
     )?;
 
-    assert_eq!(stats["numRecords"], 3);
+    assert_eq!(stats[NUM_RECORDS], 3);
 
     // First 3 leaves: id, data.name, data.tags all get nullCount
-    assert_eq!(stats["nullCount"]["id"], 0);
-    assert_eq!(stats["nullCount"]["data"]["name"], 0);
-    assert_eq!(stats["nullCount"]["data"]["tags"], 1);
+    assert_eq!(stats[NULL_COUNT]["id"], 0);
+    assert_eq!(stats[NULL_COUNT]["data"]["name"], 0);
+    assert_eq!(stats[NULL_COUNT]["data"]["tags"], 1);
 
     // 4th leaf data.props is excluded by the column limit
     assert!(
-        stats["nullCount"]["data"].get("props").is_none(),
+        stats[NULL_COUNT]["data"].get("props").is_none(),
         "props should be excluded by numIndexedCols=3"
     );
 
     // id and data.name get min/max; data.tags does not (complex type)
-    assert!(stats["minValues"]["id"].is_number());
-    assert!(stats["minValues"]["data"]["name"].is_string());
-    assert!(stats["minValues"]["data"].get("tags").is_none());
+    assert!(stats[MIN_VALUES]["id"].is_number());
+    assert!(stats[MIN_VALUES]["data"]["name"].is_string());
+    assert!(stats[MIN_VALUES]["data"].get("tags").is_none());
 
     Ok(())
 }

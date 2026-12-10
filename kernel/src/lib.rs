@@ -1,12 +1,11 @@
 //! # Delta Kernel
 //!
 //! Delta-kernel-rs is an experimental [Delta](https://github.com/delta-io/delta/) implementation
-//! focused on interoperability with a wide range of query engines. It supports reads and
-//! (experimental) writes (only blind appends in the write path currently). This library defines a
-//! number of traits which must be implemented to provide a working delta implementation. They are
-//! detailed below. There is a provided "default engine" that implements all these traits and can
-//! be used to ease integration work. See [`DefaultEngine`](engine/default/index.html) for more
-//! information.
+//! focused on interoperability with a wide range of query engines. It supports table reads, table
+//! creation, appends, file removals, deletion-vector updates, and limited schema evolution. This
+//! library defines the traits that connectors implement to provide I/O and expression evaluation.
+//! The [`delta_kernel_default_engine`](https://docs.rs/delta_kernel_default_engine) crate provides
+//! a ready-to-use implementation based on Arrow, `object_store`, and Tokio.
 //!
 //! A full `rust` example for reading table data using the default engine can be found in the
 //! [read-table-single-threaded] example (and for a more complex multi-threaded reader see the
@@ -26,15 +25,15 @@
 //! # Engine trait
 //!
 //! The [`Engine`] trait allows connectors to bring their own implementation of functionality such
-//! as reading parquet files, listing files in a file system, parsing a JSON string etc. This
-//! trait exposes methods to get sub-engines which expose the core functionalities customizable by
-//! connectors.
+//! as reading and writing Parquet and JSON files, listing files in storage, and evaluating
+//! expressions. It exposes handler traits for each capability.
+//! When adding cloud-storage functionality to an engine, such as writing JSON files, make sure to
+//! test it against S3, Azure, and GCS.
 //!
 //! ## Expression handling
 //!
-//! Expression handling is done via the [`EvaluationHandler`], which in turn allows the creation of
-//! [`ExpressionEvaluator`]s. These evaluators are created for a specific predicate [`Expression`]
-//! and allow evaluation of that predicate for a specific batch of data.
+//! [`EvaluationHandler`] creates an [`ExpressionEvaluator`] for an [`Expression`] or a
+//! [`PredicateEvaluator`] for a [`Predicate`]. Each evaluator can process multiple data batches.
 //!
 //! ## File system interactions
 //!
@@ -45,10 +44,9 @@
 //!
 //! ## Reading log and data files
 //!
-//! Delta Kernel requires the capability to read and write json files and read parquet files, which
-//! is exposed via the [`JsonHandler`] and [`ParquetHandler`] respectively. When reading files,
-//! connectors are asked to provide the context information they require to execute the actual
-//! operation. This is done by invoking methods on the [`StorageHandler`] trait.
+//! Delta Kernel requires the capability to read and write JSON and Parquet files, exposed via the
+//! [`JsonHandler`] and [`ParquetHandler`] respectively. Their read methods receive the context
+//! needed to execute the operation.
 
 #![cfg_attr(all(doc, NIGHTLY_CHANNEL), feature(doc_cfg))]
 #![warn(
@@ -87,13 +85,17 @@ use self::schema::{DataType, SchemaRef};
 
 mod action_reconciliation;
 pub mod actions;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+mod amt_path_util;
+pub mod cancellation;
 pub mod checkpoint;
+pub mod commit_range;
 pub mod committer;
-// Public under test-utils so integration tests can inspect CRC state via
-// Snapshot::get_current_crc_if_loaded_for_testing.
-#[cfg(feature = "test-utils")]
+#[cfg(feature = "adaptive-metadata-in-dev")]
+mod content_tree;
+#[cfg(feature = "internal-api")]
 pub mod crc;
-#[cfg(not(feature = "test-utils"))]
+#[cfg(not(feature = "internal-api"))]
 pub(crate) mod crc;
 pub mod engine_data;
 pub mod error;
@@ -104,9 +106,13 @@ mod log_path;
 mod log_reader;
 pub mod metrics;
 pub mod partition;
+pub(crate) mod path_encoding;
+#[cfg(feature = "declarative-plans")]
+pub mod plans;
 pub mod scan;
 pub mod schema;
 pub mod snapshot;
+pub mod struct_patch;
 pub mod table_changes;
 pub mod table_configuration;
 pub mod table_features;
@@ -116,6 +122,7 @@ pub mod transforms;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]
@@ -126,7 +133,7 @@ pub(crate) mod row_tracking;
 pub(crate) mod clustering;
 
 mod arrow_compat;
-#[cfg(any(feature = "arrow-57", feature = "arrow-58"))]
+#[cfg(any(feature = "arrow-59", feature = "arrow-60"))]
 pub use arrow_compat::*;
 
 #[cfg(feature = "internal-api")]
@@ -134,10 +141,15 @@ pub mod column_trie;
 #[cfg(not(feature = "internal-api"))]
 pub(crate) mod column_trie;
 pub mod kernel_predicates;
+#[cfg(test)]
+pub(crate) mod unit_test_utils;
+#[cfg(feature = "internal-api")]
+pub mod utils;
+#[cfg(not(feature = "internal-api"))]
 pub(crate) mod utils;
 
 #[cfg(feature = "internal-api")]
-pub use utils::try_parse_uri;
+pub use utils::{try_parse_uri, CollectInto, FoldWithOption};
 
 // for the below modules, we cannot introduce a macro to clean this up. rustfmt doesn't follow into
 // macros, and so will not format the files associated with these modules if we get too clever. see:
@@ -163,6 +175,9 @@ pub mod last_checkpoint_hint;
 #[cfg(not(feature = "internal-api"))]
 pub(crate) mod last_checkpoint_hint;
 
+#[cfg(feature = "internal-api")]
+pub mod log_segment_files;
+#[cfg(not(feature = "internal-api"))]
 pub(crate) mod log_segment_files;
 
 pub mod history_manager;
@@ -173,27 +188,40 @@ pub mod parallel;
 pub(crate) mod parallel;
 
 pub use action_reconciliation::{ActionReconciliationIterator, ActionReconciliationIteratorState};
+use cancellation::{check_cancelled, CancellableIterator};
+pub use cancellation::{CancellationToken, CancellationTokenRef, CancelledFuture};
 pub use delta_kernel_derive;
-use delta_kernel_derive::internal_api;
 pub use engine_data::{
     EngineData, FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor,
 };
-pub use error::{DeltaResult, Error};
-use expressions::{literal_expression_transform, Scalar};
+pub use error::{
+    Error, KernelError, KernelResult, KernelResultIterator, KernelResultIteratorStatic, Result,
+    ResultIterator, ResultIteratorStatic,
+};
+use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};
 pub use log_compaction::{should_compact, LogCompactionWriter};
-use schema::{StructField, StructType};
+#[cfg(feature = "declarative-plans")]
+pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanResult};
+use schema::StructField;
 pub use snapshot::{Snapshot, SnapshotRef};
 
 #[cfg(any(
-    feature = "default-engine-native-tls",
-    feature = "default-engine-rustls",
-    feature = "arrow-conversion"
+    feature = "default-engine-base",
+    feature = "arrow-conversion",
+    feature = "declarative-plans"
 ))]
 pub mod engine;
 
 /// Delta table version is 8 byte unsigned int
 pub type Version = u64;
+
+/// Converts a [`Version`] to `i64`, returning an error if the version exceeds `i64::MAX`.
+pub(crate) fn version_as_i64(version: Version) -> KernelResult<i64> {
+    version
+        .try_into()
+        .map_err(|_| KernelError::generic(format!("Delta log version {version} exceeds i64::MAX")))
+}
 
 pub type FileSize = u64;
 pub type FileIndex = u64;
@@ -205,8 +233,7 @@ pub type FileSlice = (Url, Option<Range<FileIndex>>);
 pub type FileDataReadResult = (FileMeta, Box<dyn EngineData>);
 
 /// An iterator of data read from specified files
-pub type FileDataReadResultIterator =
-    Box<dyn Iterator<Item = DeltaResult<Box<dyn EngineData>>> + Send>;
+pub type FileDataReadResultIterator = KernelResultIteratorStatic<Box<dyn EngineData>>;
 
 /// The metadata that describes an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,18 +259,20 @@ impl PartialOrd for FileMeta {
 }
 
 impl TryFrom<DirEntry> for FileMeta {
-    type Error = Error;
+    type Error = KernelError;
 
-    fn try_from(ent: DirEntry) -> DeltaResult<FileMeta> {
+    fn try_from(ent: DirEntry) -> KernelResult<FileMeta> {
         let metadata = ent.metadata()?;
         let last_modified = metadata
             .modified()?
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| Error::generic("Failed to convert file timestamp to milliseconds"))?;
+            .map_err(|_| {
+                KernelError::generic("Failed to convert file timestamp to milliseconds")
+            })?;
         let location = Url::from_file_path(ent.path())
-            .map_err(|_| Error::generic(format!("Invalid path: {:?}", ent.path())))?;
+            .map_err(|_| KernelError::generic(format!("Invalid path: {:?}", ent.path())))?;
         let last_modified = last_modified.as_millis().try_into().map_err(|_| {
-            Error::generic(format!(
+            KernelError::generic(format!(
                 "Failed to convert file modification time {:?} into i64",
                 last_modified.as_millis()
             ))
@@ -267,9 +296,9 @@ impl FileMeta {
     }
 
     /// Casts `size` to `i64`. Errors if `size` exceeds `i64::MAX`.
-    pub(crate) fn size_as_i64(&self) -> DeltaResult<i64> {
+    pub(crate) fn size_as_i64(&self) -> KernelResult<i64> {
         i64::try_from(self.size)
-            .map_err(|_| Error::generic(format!("file size {} exceeds i64::MAX", self.size)))
+            .map_err(|_| KernelError::generic(format!("file size {} exceeds i64::MAX", self.size)))
     }
 }
 
@@ -338,6 +367,13 @@ pub trait AsAny: Any + Send + Sync {
     /// let a: &dyn Any = f.any_ref();
     /// let b: &Bar = a.downcast_ref().unwrap();
     /// ```
+    ///
+    /// When downcasting from behind an `Arc<dyn Trait>`, borrow the trait object first
+    /// (`arc.as_ref().any_ref()`): `Arc<dyn Trait>` is itself `Sized + Any`, so calling `any_ref()`
+    /// directly on the `Arc` downcasts the *`Arc`*, not the value inside it. The owning [`as_any`]
+    /// has no such hazard -- its `Arc<Self>` receiver binds to the inner value.
+    ///
+    /// [`as_any`]: AsAny::as_any
     fn any_ref(&self) -> &(dyn Any + Send + Sync);
 
     /// Obtains an `Arc<dyn Any>` reference to the object:
@@ -416,7 +452,7 @@ pub trait ExpressionEvaluator: AsAny {
     /// Produces one value for each row of the input.
     /// The data type of the output is same as the type output of the expression this evaluator is
     /// using.
-    fn evaluate(&self, batch: &dyn EngineData) -> DeltaResult<Box<dyn EngineData>>;
+    fn evaluate(&self, batch: &dyn EngineData) -> KernelResult<Box<dyn EngineData>>;
 }
 
 /// Trait for implementing a Predicate evaluator.
@@ -428,7 +464,7 @@ pub trait PredicateEvaluator: AsAny {
     /// Evaluate the predicate on a given EngineData.
     ///
     /// Produces one boolean value for each row of the input.
-    fn evaluate(&self, batch: &dyn EngineData) -> DeltaResult<Box<dyn EngineData>>;
+    fn evaluate(&self, batch: &dyn EngineData) -> KernelResult<Box<dyn EngineData>>;
 }
 
 /// Provides expression evaluation capability to Delta Kernel.
@@ -458,7 +494,7 @@ pub trait EvaluationHandler: AsAny {
         input_schema: SchemaRef,
         expression: ExpressionRef,
         output_type: DataType,
-    ) -> DeltaResult<Arc<dyn ExpressionEvaluator>>;
+    ) -> KernelResult<Arc<dyn ExpressionEvaluator>>;
 
     /// Create a [`PredicateEvaluator`] that can evaluate the given [`Predicate`] on columnar
     /// batches with the given [`Schema`] to produce a column of boolean results.
@@ -475,28 +511,12 @@ pub trait EvaluationHandler: AsAny {
         &self,
         input_schema: SchemaRef,
         predicate: PredicateRef,
-    ) -> DeltaResult<Arc<dyn PredicateEvaluator>>;
-
-    /// Create a single-row all-null-value [`EngineData`] with the schema specified by
-    /// `output_schema`.
-    // NOTE: we should probably allow DataType instead of SchemaRef, but can expand that in the
-    // future.
-    fn null_row(&self, output_schema: SchemaRef) -> DeltaResult<Box<dyn EngineData>>;
+    ) -> KernelResult<Arc<dyn PredicateEvaluator>>;
 
     /// Create a multi-row [`EngineData`] by applying the given schema to multiple rows of values.
     ///
-    /// Each element in `rows` represents one row of data, where each row is a slice of structured
-    /// scalar values (one scalar per top-level field in the schema).
-    ///
-    /// # Parameters
-    ///
-    /// - `schema`: Schema describing the structure of each row.
-    /// - `rows`: Slice of rows, where each row contains one structured scalar per top-level schema
-    ///   field.
-    ///
-    /// # Returns
-    ///
-    /// A multi-row `EngineData` containing all rows.
+    /// Each element in `rows` represents one row of data, where each row contains one scalar per
+    /// top-level field in the `schema`.
     ///
     /// # Errors
     ///
@@ -511,72 +531,22 @@ pub trait EvaluationHandler: AsAny {
     fn create_many(
         &self,
         schema: SchemaRef,
-        rows: &[&[Scalar]],
-    ) -> DeltaResult<Box<dyn EngineData>>;
+        rows: Vec<Vec<Scalar>>,
+    ) -> KernelResult<Box<dyn EngineData>>;
 }
 
-/// Internal trait to allow us to have a private `create_one` API that's implemented for all
-/// EvaluationHandlers.
-// For some reason rustc doesn't detect it's usage so we allow(dead_code) here...
-#[allow(dead_code)]
-#[internal_api]
-trait EvaluationHandlerExtension: EvaluationHandler {
-    /// Create a single-row [`EngineData`] by applying the given schema to the leaf-values given in
-    /// `values`.
-    // Note: we will stick with a Schema instead of DataType (more constrained can expand in
-    // future)
-    fn create_one(&self, schema: SchemaRef, values: &[Scalar]) -> DeltaResult<Box<dyn EngineData>> {
-        // just get a single int column (arbitrary)
-        let null_row_schema = Arc::new(StructType::new_unchecked(vec![StructField::nullable(
-            "null_col",
-            DataType::INTEGER,
-        )]));
-        let null_row = self.null_row(null_row_schema.clone())?;
-
-        // Convert schema and leaf values to an expression
-        let row_expr = literal_expression_transform(schema.as_ref(), values)?;
-
-        let eval =
-            self.new_expression_evaluator(null_row_schema, row_expr.into(), schema.into())?;
-        eval.evaluate(null_row.as_ref())
-    }
-}
-
-// Auto-implement the extension trait for all EvaluationHandlers
-impl<T: EvaluationHandler + ?Sized> EvaluationHandlerExtension for T {}
-
-/// A trait that allows converting a type into (single-row) EngineData
+/// Creates one row containing a single scalar value.
 ///
-/// This is typically used with the `#[derive(IntoEngineData)]` macro
-/// which leverages the traits `ToDataType` and `Into<Scalar>` for struct fields
-/// to convert a struct into EngineData.
-///
-/// # Example
-/// ```ignore
-/// # use std::sync::Arc;
-/// # use delta_kernel_derive::{Schema, IntoEngineData};
-///
-/// #[derive(Schema, IntoEngineData)]
-/// struct MyStruct {
-///    a: i32,
-///    b: String,
-/// }
-///
-/// let my_struct = MyStruct { a: 42, b: "Hello".to_string() };
-/// // typically used with ToSchema
-/// let schema = Arc::new(MyStruct::to_schema());
-/// // single-row EngineData
-/// let engine = todo!(); // create an engine
-/// let engine_data = my_struct.into_engine_data(schema, engine);
-/// ```
-#[internal_api]
-pub(crate) trait IntoEngineData {
-    /// Consume this type to produce a single-row EngineData using the provided schema.
-    fn into_engine_data(
-        self,
-        schema: SchemaRef,
-        engine: &dyn Engine,
-    ) -> DeltaResult<Box<dyn EngineData>>;
+/// `schema` must contain exactly one top-level field whose type matches `value`.
+pub(crate) fn create_row(
+    engine: &dyn Engine,
+    schema: SchemaRef,
+    value: impl Into<Scalar>,
+) -> KernelResult<Box<dyn EngineData>> {
+    let value = value.into();
+    engine
+        .evaluation_handler()
+        .create_many(schema, vec![vec![value]])
 }
 
 /// Provides file system related functionalities to Delta Kernel.
@@ -585,34 +555,81 @@ pub(crate) trait IntoEngineData {
 /// file system where the Delta table is present. Connector implementation of
 /// this trait can hide filesystem specific details from Delta Kernel.
 pub trait StorageHandler: AsAny {
-    /// List the paths in the same directory that are lexicographically greater than
-    /// (UTF-8 sorting) the given `path`. The result should also be sorted by the file name.
+    /// Recursively list files whose full path is lexicographically greater than (UTF-8 sorting)
+    /// the given `path`, restricted to descendants of `path`'s parent directory. The result must
+    /// be sorted by the full path (UTF-8 byte order).
     ///
-    /// If the path is directory-like (ends with '/'), the result should contain
-    /// all the files in the directory.
-    fn list_from(&self, path: &Url)
-        -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<FileMeta>>>>;
+    /// The listing is **recursive**: files in nested subdirectories are included, not just files
+    /// directly under the parent. For example, listing from `dir/0001.json` may return
+    /// `dir/0002.json`, `dir/sub/0003.json`, and `dir/sub/nested/0004.json`, all interleaved
+    /// in lexicographic order.
+    ///
+    /// The parent directory is derived from `path`:
+    /// - If `path` is directory-like (ends with `/`), the parent is `path` itself and the result
+    ///   contains all files at or below that directory.
+    /// - Otherwise, the parent is the directory containing `path`, and only files (at any depth
+    ///   under that parent) whose full path sorts strictly greater than `path` are returned.
+    fn list_from(&self, path: &Url) -> KernelResult<KernelResultIteratorStatic<FileMeta>>;
+
+    /// Cancellation-aware variant of [`list_from`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`list_from`] and before each pull of the
+    /// returned iterator. It cannot interrupt I/O initiated inside [`list_from`].
+    ///
+    /// [`list_from`]: Self::list_from
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn list_from_with_cancellation(
+        &self,
+        path: &Url,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<KernelResultIteratorStatic<FileMeta>> {
+        check_cancelled(cancellation_token.as_ref())?;
+        let iter = self.list_from(path)?;
+        Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
 
     /// Read data specified by the start and end offset from the file.
-    fn read_files(
+    fn read_files(&self, files: Vec<FileSlice>) -> KernelResult<KernelResultIteratorStatic<Bytes>>;
+
+    /// Cancellation-aware variant of [`read_files`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_files`] and before each pull of the
+    /// returned iterator. It cannot interrupt I/O initiated inside [`read_files`].
+    ///
+    /// [`read_files`]: Self::read_files
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_files_with_cancellation(
         &self,
         files: Vec<FileSlice>,
-    ) -> DeltaResult<Box<dyn Iterator<Item = DeltaResult<Bytes>>>>;
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<KernelResultIteratorStatic<Bytes>> {
+        check_cancelled(cancellation_token.as_ref())?;
+        let iter = self.read_files(files)?;
+        Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
 
     /// Copy a file atomically from source to destination. If the destination file already exists,
-    /// it must return Err(Error::FileAlreadyExists).
-    fn copy_atomic(&self, src: &Url, dest: &Url) -> DeltaResult<()>;
+    /// it must return Err(KernelError::FileAlreadyExists).
+    fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()>;
 
     /// Write data to the specified path.
     ///
     /// If `overwrite` is false and the file already exists, this must return
-    /// `Err(Error::FileAlreadyExists)`.
-    fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> DeltaResult<()>;
+    /// `Err(KernelError::FileAlreadyExists)`.
+    fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()>;
 
     /// Perform a HEAD request for the given file at a Url, returning the file metadata.
     ///
-    /// If the file does not exist, this must return an `Err` with [`Error::FileNotFound`].
-    fn head(&self, path: &Url) -> DeltaResult<FileMeta>;
+    /// If the file does not exist, this must return an `Err` with [`KernelError::FileNotFound`].
+    fn head(&self, path: &Url) -> KernelResult<FileMeta>;
+
+    /// Delete the file at the given path.
+    ///
+    /// This operation is idempotent: deleting a path that does not exist should return `Ok(())`.
+    /// For any other error, this must propagate the corresponding error.
+    fn delete(&self, path: &Url) -> KernelResult<()>;
 }
 
 /// Provides JSON handling functionality to Delta Kernel.
@@ -628,7 +645,7 @@ pub trait JsonHandler: AsAny {
         &self,
         json_strings: Box<dyn EngineData>,
         output_schema: SchemaRef,
-    ) -> DeltaResult<Box<dyn EngineData>>;
+    ) -> KernelResult<Box<dyn EngineData>>;
 
     /// Read and parse the JSON format file at given locations and return the data as EngineData
     /// with the columns requested by physical schema. Note: The [`FileDataReadResultIterator`]
@@ -651,17 +668,46 @@ pub trait JsonHandler: AsAny {
     ///
     /// - `files` - File metadata for files to be read.
     /// - `physical_schema` - Select list of columns to read from the JSON file.
-    /// - `predicate` - Optional push-down predicate hint (engine is free to ignore it).
+    /// - `predicate` - Optional conservative push-down predicate. Implementations may ignore it. If
+    ///   applied, a file or row may be omitted only when the predicate cannot evaluate to true for
+    ///   any row in that unit. CAST conversion, failure, and NULL semantics must match final
+    ///   filtering over exact row values. Unsupported or missing references remain unknown without
+    ///   failing the read, including references synthesized as NULL columns during schema
+    ///   reconciliation. Returned data is not guaranteed to satisfy the predicate.
     fn read_json_files(
         &self,
         files: &[FileMeta],
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
-    ) -> DeltaResult<FileDataReadResultIterator>;
+    ) -> KernelResult<FileDataReadResultIterator>;
 
-    /// Atomically (!) write a single JSON file. Each row of the input data should be written as a
-    /// new JSON object appended to the file. this write must:
-    /// (1) serialize the data to newline-delimited json (each row is a json object literal)
+    /// Cancellation-aware variant of [`read_json_files`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_json_files`] and before each pull of the
+    /// returned iterator. It cannot interrupt I/O initiated inside [`read_json_files`].
+    ///
+    /// [`read_json_files`]: Self::read_json_files
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_json_files_with_cancellation(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        check_cancelled(cancellation_token.as_ref())?;
+        let iter = self.read_json_files(files, physical_schema, predicate)?;
+        Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
+
+    /// Atomically (!) write a single JSON file. Each selected row of the input data must be
+    /// written as a new JSON object appended to the file; rows not selected by a batch's
+    /// selection vector (see [`FilteredEngineData`]) must not be written.
+    /// [`FilteredEngineData::apply_selection_vector`] produces the selected-rows view for
+    /// implementations that do not filter during serialization. This write must:
+    /// (1) serialize the selected rows to newline-delimited json (each row is a json object
+    ///     literal)
     /// (2) write the data to storage atomically (i.e. if the file already exists, fail unless the
     ///     overwrite flag is set)
     ///
@@ -676,17 +722,24 @@ pub trait JsonHandler: AsAny {
     /// # Parameters
     ///
     /// - `path` - URL specifying the location to write the JSON file
-    /// - `data` - Iterator of EngineData to write to the JSON file. Each row should be written as a
-    ///   new JSON object appended to the file. (that is, the file is newline-delimited JSON, and
-    ///   each row is a JSON object on a single line)
+    /// - `data` - Iterator of [`FilteredEngineData`] to write to the JSON file
     /// - `overwrite` - If true, overwrite the file if it exists. If false, the call must fail if
     ///   the file exists.
+    ///
+    /// # Returns
+    ///
+    /// The exact number of serialized bytes written to the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::FileAlreadyExists`] when `overwrite` is false and the destination
+    /// exists, or another error when serialization or storage fails.
     fn write_json_file(
         &self,
         path: &Url,
-        data: Box<dyn Iterator<Item = DeltaResult<FilteredEngineData>> + Send + '_>,
+        data: KernelResultIterator<'_, FilteredEngineData>,
         overwrite: bool,
-    ) -> DeltaResult<()>;
+    ) -> KernelResult<FileSize>;
 }
 
 /// Reserved field IDs for metadata columns in Delta tables.
@@ -731,6 +784,24 @@ pub trait ParquetHandler: AsAny {
     ///    field id
     /// 2. **Field Name**: If no field ID is present in the `physical_schema`'s [`StructField`] or
     ///    no matching parquet field ID is found, fall back to matching by column name
+    ///
+    /// # Type coercion
+    ///
+    /// When `physical_schema` requests a type different from the matched Parquet column, the reader
+    /// must coerce it to the requested type when the conversion is allowed by the [Delta protocol
+    /// type widening rules]. Examples include `INTEGER` -> `LONG`, `FLOAT` -> `DOUBLE`, and `DATE`
+    /// -> `TIMESTAMP_NTZ`. See the protocol for the complete list.
+    ///
+    /// Kernel additionally requires readers to support `INT32` -> `DATE` and `INT64` ->
+    /// `TIMESTAMP` / `TIMESTAMP_NTZ` conversions for checkpoint `stats_parsed` and
+    /// `partitionValues_parsed` fields.
+    ///
+    /// Timestamp columns MUST be normalized to the protocol specified microsecond precision: a
+    /// `TIMESTAMP(MILLIS)` (or any other non-microsecond unit) column read into a `TIMESTAMP` /
+    /// `TIMESTAMP_NTZ` field must be rescaled to microseconds (a finer unit such as nanosecond is
+    /// truncated). The default engine does this via `arrow::compute::cast`.
+    ///
+    /// [Delta protocol type widening rules]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#type-widening
     ///
     /// # Metadata Columns
     ///
@@ -819,12 +890,22 @@ pub trait ParquetHandler: AsAny {
     ///
     /// - `files` - File metadata for files to be read.
     /// - `physical_schema` - Select list and order of columns to read from the Parquet file.
-    /// - `predicate` - Optional push-down predicate hint (engine is free to ignore it).
+    /// - `predicate` - Optional conservative push-down predicate. Implementations may ignore it. A
+    ///   file, row group, or row may be omitted only when the predicate cannot evaluate to true for
+    ///   any row in that unit. CAST and NULL semantics must agree with the eventual query filter.
+    ///   An evaluator using exact row values may apply the CAST directly. Footer min/max may be
+    ///   cast only when the cast preserves those bounds; otherwise footer evaluation of the CAST
+    ///   must remain unknown and must not fail the read. Other unsupported subexpressions and
+    ///   references with no matching physical or generated value must also remain unknown without
+    ///   failing the read. A missing reference remains unknown for pruning even if schema
+    ///   reconciliation synthesizes a NULL output column. Returned data is not guaranteed to
+    ///   satisfy the predicate.
     ///
     /// # Returns
-    /// A [`DeltaResult`] containing a [`FileDataReadResultIterator`].
-    /// Each element of the iterator is a [`DeltaResult`] of [`EngineData`]. The [`EngineData`]
-    /// has the contents of `files` and must match the provided `physical_schema`.
+    /// A [`KernelResult`] containing a [`FileDataReadResultIterator`].
+    /// Each element of the iterator is a [`KernelResult`] of [`EngineData`]. The [`EngineData`]
+    /// contains rows from `files` after any predicate push-down and must match the provided
+    /// `physical_schema`.
     ///
     /// Note: The [`FileDataReadResultIterator`] must emit data from files in the order that `files`
     /// is given. For example if files ["a", "b"] is provided, then the engine data iterator must
@@ -848,7 +929,27 @@ pub trait ParquetHandler: AsAny {
         files: &[FileMeta],
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
-    ) -> DeltaResult<FileDataReadResultIterator>;
+    ) -> KernelResult<FileDataReadResultIterator>;
+
+    /// Cancellation-aware variant of [`read_parquet_files`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_parquet_files`] and before each pull of
+    /// the returned iterator. It cannot interrupt I/O initiated inside [`read_parquet_files`].
+    ///
+    /// [`read_parquet_files`]: Self::read_parquet_files
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_parquet_files_with_cancellation(
+        &self,
+        files: &[FileMeta],
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        check_cancelled(cancellation_token.as_ref())?;
+        let iter = self.read_parquet_files(files, physical_schema, predicate)?;
+        Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
 
     /// Write data to a Parquet file at the specified URL.
     ///
@@ -869,7 +970,7 @@ pub trait ParquetHandler: AsAny {
     ///
     /// **Non-compliance produces files with incorrect `field_id`s**, which may lead to
     /// read failures when column mapping mode is `id` and to failures when converting
-    /// the table to Iceberg.   
+    /// the table to Iceberg.
     ///
     /// # Parameters
     ///
@@ -879,7 +980,7 @@ pub trait ParquetHandler: AsAny {
     ///
     /// # Returns
     ///
-    /// A [`DeltaResult`] indicating success or failure.
+    /// The exact number of bytes written to the parquet file.
     ///
     /// [`StructField`]: crate::schema::StructField
     /// [`ColumnMetadataKey::ColumnMappingId`]: crate::schema::ColumnMetadataKey::ColumnMappingId
@@ -890,8 +991,8 @@ pub trait ParquetHandler: AsAny {
     fn write_parquet_file(
         &self,
         location: url::Url,
-        data: Box<dyn Iterator<Item = DeltaResult<Box<dyn EngineData>>> + Send>,
-    ) -> DeltaResult<()>;
+        data: KernelResultIteratorStatic<Box<dyn EngineData>>,
+    ) -> KernelResult<FileSize>;
 
     /// Read the footer metadata from a Parquet file without reading the data.
     ///
@@ -907,8 +1008,8 @@ pub trait ParquetHandler: AsAny {
     ///
     /// # Returns
     ///
-    /// A [`DeltaResult`] containing a [`ParquetFooter`] with the Parquet file's metadata, including
-    /// the schema converted to Delta Kernel's format.
+    /// A [`KernelResult`] containing a [`ParquetFooter`] with the Parquet file's metadata,
+    /// including the schema converted to Delta Kernel's format.
     ///
     /// # Field IDs
     ///
@@ -927,14 +1028,30 @@ pub trait ParquetHandler: AsAny {
     /// [`StructField`]: crate::schema::StructField
     /// [`StructField::get_config_value`]: crate::schema::StructField::get_config_value
     /// [`ColumnMetadataKey::ParquetFieldId`]: crate::schema::ColumnMetadataKey::ParquetFieldId
-    fn read_parquet_footer(&self, file: &FileMeta) -> DeltaResult<ParquetFooter>;
+    fn read_parquet_footer(&self, file: &FileMeta) -> KernelResult<ParquetFooter>;
+
+    /// Cancellation-aware variant of [`read_parquet_footer`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_parquet_footer`] but cannot interrupt the
+    /// footer read after it starts.
+    ///
+    /// [`read_parquet_footer`]: Self::read_parquet_footer
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_parquet_footer_with_cancellation(
+        &self,
+        file: &FileMeta,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<ParquetFooter> {
+        check_cancelled(cancellation_token.as_ref())?;
+        self.read_parquet_footer(file)
+    }
 }
 
-/// The `Engine` trait encapsulates all the functionality an engine or connector needs to provide
-/// to the Delta Kernel in order to read the Delta table.
+/// The `Engine` trait encapsulates the functionality an engine or connector provides to operate
+/// on Delta tables.
 ///
-/// Engines/Connectors are expected to pass an implementation of this trait when reading a Delta
-/// table.
+/// Connectors pass an implementation of this trait to Delta Kernel operations.
 pub trait Engine: AsAny {
     /// Get the connector provided [`EvaluationHandler`].
     fn evaluation_handler(&self) -> Arc<dyn EvaluationHandler>;
@@ -947,22 +1064,27 @@ pub trait Engine: AsAny {
 
     /// Get the connector provided [`ParquetHandler`].
     fn parquet_handler(&self) -> Arc<dyn ParquetHandler>;
-}
 
-// we have an 'internal' feature flag: default-engine-base, which is actually just the shared
-// pieces of default-engine-native-tls and default-engine-rustls. the crate can't compile with
-// _only_ default-engine-base, so we give a friendly error here.
-#[cfg(all(
-    feature = "default-engine-base",
-    not(any(
-        feature = "default-engine-native-tls",
-        feature = "default-engine-rustls",
-    ))
-))]
-compile_error!(
-    "The default-engine-base feature flag is not meant to be used directly. \
-    Please use either default-engine-native-tls or default-engine-rustls."
-);
+    /// Get the connector provided [`PlanExecutor`], or `None` if this engine provides none.
+    ///
+    /// The default implementation returns `None`. A connector opts into plan-based execution by
+    /// overriding this to return its executor.
+    #[cfg(feature = "declarative-plans")]
+    fn plan_executor(&self) -> Option<Arc<dyn PlanExecutor>> {
+        None
+    }
+
+    /// Get the connector provided [`PlanExecutor`], erroring if this engine provides none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Unsupported`] when [`plan_executor`](Self::plan_executor) is `None`.
+    #[cfg(feature = "declarative-plans")]
+    fn require_plan_executor(&self) -> KernelResult<Arc<dyn PlanExecutor>> {
+        self.plan_executor()
+            .ok_or_else(|| KernelError::unsupported("this engine does not provide a PlanExecutor"))
+    }
+}
 
 // Rustdoc's documentation tests can do some things that regular unit tests can't. Here we are
 // using doctests to test macros. Specifically, we are testing for failed macro invocations due

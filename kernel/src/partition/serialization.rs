@@ -15,7 +15,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::expressions::{DecimalData, Scalar};
-use crate::{DeltaResult, Error};
+use crate::{KernelError, KernelResult};
 
 /// The UNIX epoch (1970-01-01) expressed as a CE day number for chrono's
 /// `NaiveDate::from_num_days_from_ce_opt`, which counts from 0001-01-01.
@@ -77,7 +77,7 @@ pub(crate) fn would_serialize_to_null(value: &Scalar) -> bool {
 /// The inverse of [`PrimitiveType::parse_scalar`].
 ///
 /// [`PrimitiveType::parse_scalar`]: crate::schema::PrimitiveType::parse_scalar
-pub fn serialize_partition_value(value: &Scalar) -> DeltaResult<Option<String>> {
+pub fn serialize_partition_value(value: &Scalar) -> KernelResult<Option<String>> {
     match value {
         Scalar::Null(_) => Ok(None),
         Scalar::String(s) if s.is_empty() => Ok(None),
@@ -92,13 +92,17 @@ pub fn serialize_partition_value(value: &Scalar) -> DeltaResult<Option<String>> 
         Scalar::Date(days) => Ok(Some(format_date(*days)?)),
         Scalar::Timestamp(us) => Ok(Some(format_timestamp(*us)?)),
         Scalar::TimestampNtz(us) => Ok(Some(format_timestamp_ntz(*us)?)),
+        Scalar::IntervalYearMonth(months) => Ok(Some(format_year_month_interval(*months))),
+        Scalar::IntervalDayTime(micros) => Ok(Some(format_day_time_interval(*micros))),
         Scalar::Decimal(d) => Ok(Some(format_decimal(d))),
         Scalar::Binary(b) if b.is_empty() => Ok(None),
         Scalar::Binary(b) => Ok(Some(format_binary(b)?)),
-        Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => Err(Error::generic(format!(
-            "cannot serialize partition value: type {:?} is not a valid partition column type",
-            value.data_type()
-        ))),
+        Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => {
+            Err(KernelError::generic(format!(
+                "cannot serialize partition value: type {:?} is not a valid partition column type",
+                value.data_type()
+            )))
+        }
     }
 }
 
@@ -158,37 +162,60 @@ fn format_f64(v: f64) -> String {
 }
 
 /// Formats a date value (days since UNIX epoch) as "YYYY-MM-DD".
-fn format_date(days: i32) -> DeltaResult<String> {
+fn format_date(days: i32) -> KernelResult<String> {
     let ce_days = UNIX_EPOCH_CE_DAYS.checked_add(days).ok_or_else(|| {
-        Error::generic(format!("date value {days} days from epoch is out of range"))
+        KernelError::generic(format!("date value {days} days from epoch is out of range"))
     })?;
     NaiveDate::from_num_days_from_ce_opt(ce_days)
         .map(|d| d.format("%Y-%m-%d").to_string())
-        .ok_or_else(|| Error::generic(format!("date value {days} days from epoch is out of range")))
+        .ok_or_else(|| {
+            KernelError::generic(format!("date value {days} days from epoch is out of range"))
+        })
 }
 
 /// Converts microseconds since epoch to a [`DateTime`], returning an error if out of range.
-fn micros_to_datetime(micros: i64, label: &str) -> DeltaResult<DateTime<Utc>> {
+fn micros_to_datetime(micros: i64, label: &str) -> KernelResult<DateTime<Utc>> {
     let secs = micros.div_euclid(1_000_000);
     let subsec_nanos = (micros.rem_euclid(1_000_000) as u32) * 1000;
     DateTime::from_timestamp(secs, subsec_nanos).ok_or_else(|| {
-        Error::generic(format!(
+        KernelError::generic(format!(
             "{label} value {micros} microseconds from epoch is out of range"
         ))
     })
 }
 
 /// Formats a timestamp (microseconds since epoch) as ISO 8601: "YYYY-MM-DDTHH:MM:SS.ffffffZ".
-fn format_timestamp(micros: i64) -> DeltaResult<String> {
+fn format_timestamp(micros: i64) -> KernelResult<String> {
     micros_to_datetime(micros, "timestamp")
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
 }
 
 /// Formats a timestamp without timezone (microseconds) as "YYYY-MM-DD HH:MM:SS.ffffff".
 /// Space separator, no Z suffix (there is no timezone).
-fn format_timestamp_ntz(micros: i64) -> DeltaResult<String> {
+fn format_timestamp_ntz(micros: i64) -> KernelResult<String> {
     micros_to_datetime(micros, "timestamp_ntz")
         .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+}
+
+fn format_year_month_interval(months: i32) -> String {
+    let sign = if months < 0 { "-" } else { "" };
+    let abs = months.unsigned_abs();
+    format!("INTERVAL '{sign}{}-{}' YEAR TO MONTH", abs / 12, abs % 12)
+}
+
+fn format_day_time_interval(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let abs = micros.unsigned_abs();
+    let fraction = format!("{:06}", abs % 1_000_000);
+    let fraction = fraction.trim_end_matches('0');
+    let separator = if fraction.is_empty() { "" } else { "." };
+    let total_secs = abs / 1_000_000;
+    let (secs, total_mins) = (total_secs % 60, total_secs / 60);
+    let (mins, total_hours) = (total_mins % 60, total_mins / 60);
+    let (hours, days) = (total_hours % 24, total_hours / 24);
+    format!(
+        "INTERVAL '{sign}{days} {hours:02}:{mins:02}:{secs:02}{separator}{fraction}' DAY TO SECOND"
+    )
 }
 
 /// Formats a decimal value preserving scale (trailing zeros).
@@ -213,10 +240,12 @@ fn format_decimal(d: &DecimalData) -> String {
 ///
 /// Returns an error if the bytes are not valid UTF-8. For example, `[0x48, 0x49]`
 /// ("HI") succeeds, but `[0xDE, 0xAD]` fails because those bytes are not valid UTF-8.
-fn format_binary(bytes: &[u8]) -> DeltaResult<String> {
+fn format_binary(bytes: &[u8]) -> KernelResult<String> {
     std::str::from_utf8(bytes)
         .map(|s| s.to_string())
-        .map_err(|e| Error::generic(format!("binary partition value is not valid UTF-8: {e}")))
+        .map_err(|e| {
+            KernelError::generic(format!("binary partition value is not valid UTF-8: {e}"))
+        })
 }
 
 #[cfg(test)]
@@ -257,10 +286,7 @@ mod tests {
     /// columns should be rejected by validation before reaching serialization.
     #[test]
     fn test_null_complex_type_returns_none() {
-        let val = Scalar::Null(DataType::Array(Box::new(ArrayType::new(
-            DataType::INTEGER,
-            false,
-        ))));
+        let val = Scalar::null(ArrayType::new(DataType::INTEGER, false));
         assert_eq!(serialize_partition_value(&val).unwrap(), None);
     }
 
@@ -522,10 +548,38 @@ mod tests {
         Scalar::decimal(1_230_000_000_000_000_000i128, 38, 18).unwrap(),
         PrimitiveType::decimal(38, 18).unwrap()
     )]
+    #[case::interval_ym(Scalar::IntervalYearMonth(30), PrimitiveType::IntervalYearMonth)]
+    #[case::interval_ym_neg(Scalar::IntervalYearMonth(-18), PrimitiveType::IntervalYearMonth)]
+    #[case::interval_ym_zero(Scalar::IntervalYearMonth(0), PrimitiveType::IntervalYearMonth)]
+    #[case::interval_ym_min(Scalar::IntervalYearMonth(i32::MIN), PrimitiveType::IntervalYearMonth)]
+    #[case::interval_ym_max(Scalar::IntervalYearMonth(i32::MAX), PrimitiveType::IntervalYearMonth)]
+    #[case::interval_dt(
+        Scalar::IntervalDayTime(131_445_000_000),
+        PrimitiveType::IntervalDayTime
+    )]
+    #[case::interval_dt_neg(Scalar::IntervalDayTime(-5), PrimitiveType::IntervalDayTime)]
+    #[case::interval_dt_min(Scalar::IntervalDayTime(i64::MIN), PrimitiveType::IntervalDayTime)]
+    #[case::interval_dt_max(Scalar::IntervalDayTime(i64::MAX), PrimitiveType::IntervalDayTime)]
     fn test_roundtrip(#[case] input: Scalar, #[case] ptype: PrimitiveType) {
         let serialized = serialize_partition_value(&input).unwrap().unwrap();
         let parsed = ptype.parse_scalar(&serialized).unwrap();
         assert_eq!(parsed, input);
+    }
+
+    /// Interval partition values serialize to Spark ANSI interval literal strings. The
+    /// year-month spelling is verified against the DAT `intv_003` workload.
+    #[rstest]
+    #[case(Scalar::IntervalYearMonth(12), "INTERVAL '1-0' YEAR TO MONTH")]
+    #[case(Scalar::IntervalYearMonth(30), "INTERVAL '2-6' YEAR TO MONTH")]
+    #[case(
+        Scalar::IntervalDayTime(131_445_000_000),
+        "INTERVAL '1 12:30:45' DAY TO SECOND"
+    )]
+    fn test_spark_ref_interval(#[case] input: Scalar, #[case] expected: &str) {
+        assert_eq!(
+            serialize_partition_value(&input).unwrap(),
+            Some(expected.to_string())
+        );
     }
 
     /// Kernel formats the smallest subnormal double as "5.0E-324" while Delta-Spark
@@ -569,7 +623,7 @@ mod tests {
     #[test]
     fn test_non_null_struct_returns_error() {
         let data = StructData::try_new(
-            vec![StructField::new("x", DataType::INTEGER, true)],
+            vec![StructField::nullable("x", DataType::INTEGER)],
             vec![Scalar::Integer(1)],
         )
         .unwrap();

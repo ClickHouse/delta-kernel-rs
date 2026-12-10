@@ -6,6 +6,7 @@ use chrono::{DateTime, Days};
 use delta_kernel_derive::internal_api;
 use tracing::debug;
 
+use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::engine::arrow_utils::RowIndexBuilder;
 use crate::expressions::{ColumnName, DecimalData, Predicate, Scalar};
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
@@ -32,9 +33,9 @@ pub(crate) trait ParquetRowGroupSkipping {
         row_indexes: Option<&mut RowIndexBuilder>,
     ) -> Self;
 
-    /// Like [`with_row_group_filter`](Self::with_row_group_filter), but for checkpoint and sidecar
-    /// parquet files where statistics are nested under `add.stats_parsed.*` and partition values
-    /// under `add.partitionValues_parsed.*`.
+    /// Filters checkpoint and sidecar row groups based on matching Add actions. Callers that need
+    /// non-Add actions must protect those rows separately. Statistics are nested under
+    /// `add.stats_parsed.*`, with partition values under `add.partitionValues_parsed.*`.
     ///
     /// The `predicate` uses physical column names (e.g. `x > 10`, or `col-abc-123 > 10` under
     /// column mapping), and the filter internally maps them to the checkpoint's nested stats
@@ -193,12 +194,17 @@ fn extract_min_scalar(data_type: &DataType, stats: &Statistics) -> Option<Scalar
         (TimestampNtz, Statistics::Int64(s)) => Scalar::TimestampNtz(*s.min_opt()?),
         (TimestampNtz, Statistics::Int32(s)) => timestamp_from_date(s.min_opt())?,
         (TimestampNtz, _) => return None, // TODO: Int96 timestamps
+        (IntervalYearMonth | IntervalDayTime, _) => return None,
         (Decimal(d), Statistics::Int32(i)) => DecimalData::try_new(*i.min_opt()?, *d).ok()?.into(),
         (Decimal(d), Statistics::Int64(i)) => DecimalData::try_new(*i.min_opt()?, *d).ok()?.into(),
         (Decimal(d), Statistics::FixedLenByteArray(b)) => {
             decimal_from_bytes(b.min_bytes_opt(), *d)?
         }
         (Decimal(..), _) => return None,
+        // Void columns have no Parquet representation, so no stats exist
+        (Void, _) => return None,
+        #[cfg(feature = "geo-type-in-dev")]
+        (Geometry(_) | Geography(_), _) => return None,
     };
     Some(value)
 }
@@ -237,37 +243,41 @@ fn extract_max_scalar(data_type: &DataType, stats: &Statistics) -> Option<Scalar
         (TimestampNtz, Statistics::Int64(s)) => Scalar::TimestampNtz(*s.max_opt()?),
         (TimestampNtz, Statistics::Int32(s)) => timestamp_from_date(s.max_opt())?,
         (TimestampNtz, _) => return None, // TODO: Int96 timestamps
+        (IntervalYearMonth | IntervalDayTime, _) => return None,
         (Decimal(d), Statistics::Int32(i)) => DecimalData::try_new(*i.max_opt()?, *d).ok()?.into(),
         (Decimal(d), Statistics::Int64(i)) => DecimalData::try_new(*i.max_opt()?, *d).ok()?.into(),
         (Decimal(d), Statistics::FixedLenByteArray(b)) => {
             decimal_from_bytes(b.max_bytes_opt(), *d)?
         }
         (Decimal(..), _) => return None,
+        // Void columns have no Parquet representation, so no stats exist
+        (Void, _) => return None,
+        #[cfg(feature = "geo-type-in-dev")]
+        (Geometry(_) | Geography(_), _) => return None,
     };
     Some(value)
 }
 
-/// Extracts the null count from parquet footer statistics for a column.
+/// Extracts the null count from parquet footer statistics for a column. Returns `None` for a
+/// missing count (supported parquet versions do not force it to zero, see arrow-rs#9451).
 fn extract_nullcount(stats: Option<&Statistics>) -> Option<i64> {
-    // WARNING: The parquet footer decoding forces missing stats to Some(0), which would cause
-    // an IS NULL predicate to wrongly skip the file if it contains any NULL values. To be safe,
-    // we must never return Some(0). See https://github.com/apache/arrow-rs/issues/9451.
-    let nullcount = stats?.null_count_opt().filter(|n| *n > 0);
-
-    // Parquet nullcount stats are always u64, so we can directly return the value instead of
-    // wrapping it in a Scalar. We can safely cast it from u64 to i64 because the nullcount can
-    // never be larger than the rowcount and the parquet rowcount stat is i64.
-    Some(nullcount? as i64)
+    // Cast u64 to i64 is safe: nullcount can never exceed the i64 rowcount.
+    Some(stats?.null_count_opt()? as i64)
 }
 
 fn decimal_from_bytes(bytes: Option<&[u8]>, dtype: DecimalType) -> Option<Scalar> {
-    // WARNING: The bytes are stored in big-endian order; reverse and then 0-pad to 16 bytes.
+    // Statistics are a minimal-width big-endian two's-complement integer. Sign-extend to
+    // 16 bytes on the stack (no heap alloc) and copy in as little-endian: fill with 0xFF
+    // when the sign bit of the most-significant (first, big-endian) byte is set, else 0x00.
+    // Zero-padding a negative value would decode it as a large positive i128 and wrongly
+    // prune row groups. `(b >> 7) * 0xFF` sets the fill without a data-dependent branch.
     let bytes = bytes.filter(|b| b.len() <= 16)?;
-    let mut bytes = Vec::from(bytes);
-    bytes.reverse();
-    bytes.resize(16, 0u8);
-    let bytes: [u8; 16] = bytes.try_into().ok()?;
-    let value = DecimalData::try_new(i128::from_le_bytes(bytes), dtype).ok()?;
+    let fill = bytes.first().map_or(0x00, |&b| (b >> 7) * 0xFF);
+    let mut le = [fill; 16];
+    for (dst, &src) in le.iter_mut().zip(bytes.iter().rev()) {
+        *dst = src;
+    }
+    let value = DecimalData::try_new(i128::from_le_bytes(le), dtype).ok()?;
     Some(value.into())
 }
 
@@ -310,15 +320,22 @@ struct StatsColumnIndices {
 /// a checkpoint file where statistics are nested under `add.stats_parsed.{minValues,maxValues,
 /// nullCount}.<col>` and partition values under `add.partitionValues_parsed.<col>`.
 ///
-/// Because checkpoint statistics are aggregates _of_ per-file statistics, a null value in a stat
-/// column means the corresponding file was missing that statistic. The parquet footer min/max
-/// ignores nulls, which can produce misleading aggregates. To prevent false pruning, this filter
-/// returns `None` for any stat whose column contains null values in the row group (checked via
-/// the column's own null count in the parquet footer).
+/// A data-stat leaf is null when an Add lacks that statistic or when the row is not an Add. Because
+/// parquet footer min/max ignore those nulls, the filter treats a stat as unavailable whenever its
+/// footer null count is nonzero.
 ///
-/// Partition columns are handled separately: their footer min/max of
-/// `add.partitionValues_parsed.<col>` can be used directly without null guarding, because parquet
-/// footer stats ignore null values (which may appear for non-add action rows).
+/// Partition columns read their footer min/max of `add.partitionValues_parsed.<col>` directly,
+/// without a null guard. Footer min/max ignore nulls, so a non-matching comparison may prune a row
+/// group containing a null partition leaf. This is sound for scan checkpoint reads because non-Add
+/// rows do not participate in replay and an Add with a null partition value cannot match the
+/// comparison.
+///
+/// For example, consider a row group with an Add for partition `p = "A"` whose data statistics are
+/// all null, plus a Remove whose entire `add` struct is null. The partition leaf still contains
+/// `["A", null]`, even though both rows have null data-stat leaves. Its footer min/max is therefore
+/// `"A"`, because parquet ignores the Remove's null. For `p = "B"`, pruning drops the non-matching
+/// Add and the irrelevant Remove. The null data-stat leaves remain guarded and cannot cause
+/// pruning.
 #[allow(dead_code)]
 pub(crate) struct CheckpointRowGroupFilter<'a> {
     row_group: &'a RowGroupMetaData,
@@ -366,11 +383,6 @@ impl<'a> CheckpointRowGroupFilter<'a> {
             != Some(false)
     }
 
-    /// Returns `true` if the column is a partition column.
-    fn is_partition_column(&self, col: &ColumnName) -> bool {
-        is_partition_column(col, self.partition_columns)
-    }
-
     /// Returns the footer statistics for a parquet column at the given index.
     fn get_stats_at(&self, index: usize) -> Option<&Statistics> {
         self.row_group.column(index).statistics()
@@ -399,7 +411,7 @@ impl<'a> CheckpointRowGroupFilter<'a> {
 
 impl ParquetStatsProvider for CheckpointRowGroupFilter<'_> {
     fn get_parquet_min_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Scalar> {
-        if self.is_partition_column(col) {
+        if is_top_level_partition_column(col, self.partition_columns) {
             let &idx = self.partition_column_indices.get(col)?;
             return extract_min_scalar(data_type, self.get_stats_at(idx)?);
         }
@@ -407,7 +419,7 @@ impl ParquetStatsProvider for CheckpointRowGroupFilter<'_> {
     }
 
     fn get_parquet_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Scalar> {
-        if self.is_partition_column(col) {
+        if is_top_level_partition_column(col, self.partition_columns) {
             let &idx = self.partition_column_indices.get(col)?;
             return extract_max_scalar(data_type, self.get_stats_at(idx)?);
         }
@@ -416,7 +428,7 @@ impl ParquetStatsProvider for CheckpointRowGroupFilter<'_> {
     }
 
     fn get_parquet_nullcount_stat(&self, col: &ColumnName) -> Option<i64> {
-        if self.is_partition_column(col) {
+        if is_top_level_partition_column(col, self.partition_columns) {
             let &idx = self.partition_column_indices.get(col)?;
             return extract_nullcount(self.get_stats_at(idx));
         }
@@ -499,7 +511,7 @@ pub(crate) fn compute_field_indices(
 /// Returns `true` if the column is a top-level partition column.
 /// Delta partition columns are always top-level (no nested partition columns).
 #[allow(dead_code)]
-fn is_partition_column(col: &ColumnName, partition_columns: &HashSet<String>) -> bool {
+fn is_top_level_partition_column(col: &ColumnName, partition_columns: &HashSet<String>) -> bool {
     let path = col.path();
     path.len() == 1 && partition_columns.contains(path[0].as_str())
 }
@@ -529,7 +541,7 @@ fn compute_checkpoint_field_indices(
         if parts.len() == 3 && parts[0] == "add" && parts[1] == "partitionValues_parsed" {
             let col_name = ColumnName::new([&parts[2]]);
             if referenced_columns.contains(&col_name)
-                && is_partition_column(&col_name, partition_columns)
+                && is_top_level_partition_column(&col_name, partition_columns)
             {
                 partition_indices.insert(col_name, i);
             }
@@ -542,15 +554,15 @@ fn compute_checkpoint_field_indices(
             let col_name = ColumnName::new(&parts[3..]);
             // Skip partition columns (they use partitionValues_parsed, not stats_parsed)
             if !referenced_columns.contains(&col_name)
-                || is_partition_column(&col_name, partition_columns)
+                || is_top_level_partition_column(&col_name, partition_columns)
             {
                 continue;
             }
             let entry = stats_indices.entry(col_name).or_default();
             match stat_type {
-                "minValues" => entry.min_index = Some(i),
-                "maxValues" => entry.max_index = Some(i),
-                "nullCount" => entry.nullcount_index = Some(i),
+                MIN_VALUES => entry.min_index = Some(i),
+                MAX_VALUES => entry.max_index = Some(i),
+                NULL_COUNT => entry.nullcount_index = Some(i),
                 _ => {}
             }
         }

@@ -1,5 +1,4 @@
 KERNEL_PATH := ../..
-KERNEL_FEATURES := default-engine-rustls,arrow,internal-api,prettyprint
 
 .PHONY: test serve build clean
 
@@ -11,11 +10,19 @@ build:
 serve:
 	mdbook serve
 
-# Test that code examples compile
+# Test that code examples compile. Build both crates in one cargo invocation so the
+# resulting artifacts contain a single delta_kernel rmeta with the unified
+# feature set. Two separate cargo builds would leave two rmetas behind and mdbook test
+# cannot pick one (E0464).
 test:
 	cargo clean --manifest-path $(KERNEL_PATH)/kernel/Cargo.toml
-	cargo build --locked --manifest-path $(KERNEL_PATH)/kernel/Cargo.toml --features "$(KERNEL_FEATURES)"
-	mdbook test -L $(KERNEL_PATH)/target/debug/deps
+	@artifacts=$$(mktemp); \
+	trap 'rm -f "$$artifacts"' EXIT; \
+	cargo build --locked --manifest-path $(KERNEL_PATH)/Cargo.toml \
+	  --message-format=json-render-diagnostics \
+	  -p delta_kernel -p delta_kernel_default_engine \
+	  --features "delta_kernel/internal-api,delta_kernel/prettyprint,delta_kernel_default_engine/rustls,delta_kernel_default_engine/arrow" \
+	  > "$$artifacts" && python3 test.py "$$artifacts"
 
 # Clean build artifacts
 clean:

@@ -12,7 +12,7 @@ use delta_kernel::arrow::util::pretty::print_batches;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
 use delta_kernel::scan::state::{transform_to_logical, DvInfo, ScanFile};
 use delta_kernel::schema::SchemaRef;
-use delta_kernel::{DeltaResult, Engine, ExpressionRef, FileMeta, Snapshot};
+use delta_kernel::{Engine, ExpressionRef, FileMeta, KernelResult, Snapshot};
 use url::Url;
 
 /// An example program that reads a table using multiple threads. This shows the use of the
@@ -58,7 +58,7 @@ struct FileToScan {
 }
 
 // This is the callback that will be called for each valid scan row
-fn send_scan_file(scan_tx: &mut spmc::Sender<FileToScan>, scan_file: ScanFile) -> bool {
+fn send_scan_file(scan_tx: &mut spmc::Sender<FileToScan>, scan_file: ScanFile) {
     let scan_file = FileToScan {
         path: scan_file.path.to_string(),
         size: scan_file.size,
@@ -66,7 +66,6 @@ fn send_scan_file(scan_tx: &mut spmc::Sender<FileToScan>, scan_file: ScanFile) -
         dv_info: scan_file.dv_info,
     };
     scan_tx.send(scan_file).unwrap();
-    true
 }
 
 struct ScanState {
@@ -75,7 +74,7 @@ struct ScanState {
     logical_schema: SchemaRef,
 }
 
-fn try_main() -> DeltaResult<()> {
+fn try_main() -> KernelResult<()> {
     let cli = Cli::parse_with_examples(env!("CARGO_PKG_NAME"), "Read", "read", "");
 
     let url = delta_kernel::try_parse_uri(&cli.location_args.path)?;

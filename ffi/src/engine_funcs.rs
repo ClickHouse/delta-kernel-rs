@@ -4,18 +4,17 @@ use std::sync::Arc;
 
 use delta_kernel::schema::{DataType, Schema, SchemaRef};
 use delta_kernel::{
-    DeltaResult, EngineData, Error, Expression, ExpressionEvaluator, ExpressionRef,
-    FileDataReadResultIterator,
+    EngineData, Expression, ExpressionEvaluator, ExpressionRef, FileDataReadResultIterator,
+    KernelError, KernelResult,
 };
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::debug;
 use url::Url;
 
 use super::handle::Handle;
-use crate::panic::catch_panic_into_result;
 use crate::{
-    ExclusiveEngineData, ExternEngine, ExternResult, KernelStringSlice, NullableCvoid,
-    SharedExternEngine, SharedSchema, TryFromStringSlice,
+    ExclusiveEngineData, ExternEngine, ExternResult, IntoExternResult, KernelStringSlice,
+    NullableCvoid, SharedExternEngine, SharedSchema, TryFromStringSlice,
 };
 
 #[repr(C)]
@@ -46,6 +45,17 @@ impl Drop for FileReadResultIterator {
     }
 }
 
+impl FileReadResultIterator {
+    /// Wrap a kernel `EngineData` iterator (paired with the engine that produced it) into a handle
+    /// the engine can drain via [`read_result_next`] and release with [`free_read_result_iter`].
+    pub(crate) fn into_handle(
+        data: FileDataReadResultIterator,
+        engine: Arc<dyn ExternEngine>,
+    ) -> Handle<ExclusiveFileReadResultIterator> {
+        Box::new(FileReadResultIterator { data, engine }).into()
+    }
+}
+
 /// Call the engine back with the next `EngineData` batch read by Parquet/Json handler. The
 /// _engine_ "owns" the data that is passed into the `engine_visitor`, since it is allocated by the
 /// `Engine` being used for log-replay. If the engine wants the kernel to free this data, it _must_
@@ -66,13 +76,9 @@ pub unsafe extern "C" fn read_result_next(
         engine_data: Handle<ExclusiveEngineData>,
     ),
 ) -> ExternResult<bool> {
-    let panic_engine = unsafe { data.as_ref() }.engine.clone();
-    unsafe {
-        catch_panic_into_result(&panic_engine.as_ref(), || {
-            let iter = data.as_mut();
-            read_result_next_impl(iter, engine_context, engine_visitor)
-        })
-    }
+    let iter = unsafe { data.as_mut() };
+    crate::panic::catch_panic(|| read_result_next_impl(iter, engine_context, engine_visitor))
+        .into_extern_result(iter.engine.error_allocator())
 }
 
 fn read_result_next_impl(
@@ -82,7 +88,7 @@ fn read_result_next_impl(
         engine_context: NullableCvoid,
         engine_data: Handle<ExclusiveEngineData>,
     ),
-) -> DeltaResult<bool> {
+) -> KernelResult<bool> {
     if let Some(data) = iter.data.next().transpose()? {
         (engine_visitor)(engine_context, data.into());
         Ok(true)
@@ -111,22 +117,19 @@ pub unsafe extern "C" fn read_parquet_file(
     file: &FileMeta,
     physical_schema: Handle<SharedSchema>,
 ) -> ExternResult<Handle<ExclusiveFileReadResultIterator>> {
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), || {
-            let engine = engine.clone_as_arc();
-            let physical_schema = physical_schema.clone_as_arc();
-            let path = TryFromStringSlice::try_from_slice(&file.path);
-            read_parquet_file_impl(engine.clone(), path, file, physical_schema)
-        })
-    }
+    let engine = unsafe { engine.clone_as_arc() };
+    let physical_schema = unsafe { physical_schema.clone_as_arc() };
+    let path = unsafe { TryFromStringSlice::try_from_slice(&file.path) };
+    let res = read_parquet_file_impl(engine.clone(), path, file, physical_schema);
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn read_parquet_file_impl(
     extern_engine: Arc<dyn ExternEngine>,
-    path: DeltaResult<&str>,
+    path: KernelResult<&str>,
     file: &FileMeta,
     physical_schema: Arc<Schema>,
-) -> DeltaResult<Handle<ExclusiveFileReadResultIterator>> {
+) -> KernelResult<Handle<ExclusiveFileReadResultIterator>> {
     let engine = extern_engine.engine();
     let parquet_handler = engine.parquet_handler();
     let location = Url::parse(path?)?;
@@ -136,7 +139,7 @@ fn read_parquet_file_impl(
         size: file
             .size
             .try_into()
-            .map_err(|_| Error::generic_err("unable to convert to FileSize"))?,
+            .map_err(|_| KernelError::generic_err("unable to convert to FileSize"))?,
     };
     // TODO: Plumb the predicate through the FFI?
     let data = parquet_handler.read_parquet_files(&[delta_fm], physical_schema, None)?;
@@ -164,15 +167,12 @@ pub unsafe extern "C" fn new_expression_evaluator(
     // TODO: Make this a data_type, and give a way for c code to go between schema <-> datatype
     output_type: Handle<SharedSchema>,
 ) -> ExternResult<Handle<SharedExpressionEvaluator>> {
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), || {
-            let engine = engine.clone_as_arc();
-            let input_schema = input_schema.clone_as_arc();
-            let output_type: DataType = output_type.as_ref().clone().into();
-            let expression = Arc::new(expression.clone());
-            new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type)
-        })
-    }
+    let engine = unsafe { engine.clone_as_arc() };
+    let input_schema = unsafe { input_schema.clone_as_arc() };
+    let output_type: DataType = output_type.as_ref().clone().into();
+    let expression = Arc::new(expression.clone());
+    let res = new_expression_evaluator_impl(engine.clone(), input_schema, expression, output_type);
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn new_expression_evaluator_impl(
@@ -180,7 +180,7 @@ fn new_expression_evaluator_impl(
     input_schema: SchemaRef,
     expression: ExpressionRef,
     output_type: DataType,
-) -> DeltaResult<Handle<SharedExpressionEvaluator>> {
+) -> KernelResult<Handle<SharedExpressionEvaluator>> {
     let engine = extern_engine.engine();
     let evaluator = engine.evaluation_handler().new_expression_evaluator(
         input_schema,
@@ -210,28 +210,24 @@ pub unsafe extern "C" fn evaluate_expression(
     batch: &mut Handle<ExclusiveEngineData>,
     evaluator: Handle<SharedExpressionEvaluator>,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), || {
-            let batch = batch.as_mut();
-            let evaluator = evaluator.clone_as_arc();
-            evaluate_expression_impl(batch, evaluator.as_ref())
-        })
-    }
+    let engine = unsafe { engine.clone_as_arc() };
+    let batch = unsafe { batch.as_mut() };
+    let evaluator = unsafe { evaluator.clone_as_arc() };
+    let res = evaluate_expression_impl(batch, evaluator.as_ref());
+    crate::panic::catch_panic(|| res).into_extern_result(&engine.as_ref())
 }
 
 fn evaluate_expression_impl(
     batch: &dyn EngineData,
     evaluator: &dyn ExpressionEvaluator,
-) -> DeltaResult<Handle<ExclusiveEngineData>> {
+) -> KernelResult<Handle<ExclusiveEngineData>> {
     evaluator.evaluate(batch).map(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use delta_kernel::schema::{DataType, StructField, StructType};
-    use delta_kernel::Expression;
+    use delta_kernel::expressions::lit;
+    use delta_kernel::schema::schema_ref;
 
     use super::{free_expression_evaluator, new_expression_evaluator};
     use crate::ffi_test_utils::ok_or_panic;
@@ -242,10 +238,8 @@ mod tests {
     #[test]
     fn test_new_expression_evaluator() {
         let engine = get_default_engine("memory:///doesntmatter/foo");
-        let in_schema = Arc::new(
-            StructType::try_new(vec![StructField::new("a", DataType::LONG, true)]).unwrap(),
-        );
-        let expr = Expression::literal(1);
+        let in_schema = schema_ref! { nullable "a": LONG };
+        let expr = lit(1);
         let output_type: Handle<SharedSchema> = in_schema.clone().into();
         let in_schema_handle: Handle<SharedSchema> = in_schema.into();
         unsafe {

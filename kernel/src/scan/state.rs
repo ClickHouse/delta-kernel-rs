@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use derive_more::From;
 use roaring::RoaringTreemap;
 use serde::Deserialize;
 use tracing::warn;
@@ -15,19 +16,13 @@ use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGet
 use crate::scan::get_transform_for_row;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, Schema, SchemaRef};
 use crate::utils::require;
-use crate::{DeltaResult, Engine, EngineData, Error, ExpressionRef};
+use crate::{Engine, EngineData, ExpressionRef, KernelError, KernelResult};
 
 /// this struct can be used by an engine to materialize a selection vector
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, From)]
+#[from(DeletionVectorDescriptor)]
 pub struct DvInfo {
     pub(crate) deletion_vector: Option<DeletionVectorDescriptor>,
-}
-
-impl From<DeletionVectorDescriptor> for DvInfo {
-    fn from(deletion_vector: DeletionVectorDescriptor) -> Self {
-        let deletion_vector = Some(deletion_vector);
-        DvInfo { deletion_vector }
-    }
 }
 
 /// Give engines an easy way to consume stats
@@ -42,6 +37,20 @@ pub struct Stats {
 }
 
 impl DvInfo {
+    /// Returns the number of rows the deletion vector removes, or `None` if there is no deletion
+    /// vector. This reads the descriptor metadata without loading the deletion vector.
+    ///
+    /// Returns [`KernelError::DeletionVector`] if the stored cardinality is negative.
+    pub fn cardinality(&self) -> KernelResult<Option<u64>> {
+        self.deletion_vector
+            .as_ref()
+            .map(|dv| {
+                u64::try_from(dv.cardinality)
+                    .map_err(|_| KernelError::deletion_vector("cardinality must be non-negative"))
+            })
+            .transpose()
+    }
+
     /// Check if this DvInfo contains a Deletion Vector. This is mostly used to know if the
     /// associated [`Stats`] struct has fully accurate information or not.
     pub fn has_vector(&self) -> bool {
@@ -52,7 +61,7 @@ impl DvInfo {
         &self,
         engine: &dyn Engine,
         table_root: &url::Url,
-    ) -> DeltaResult<Option<RoaringTreemap>> {
+    ) -> KernelResult<Option<RoaringTreemap>> {
         self.deletion_vector
             .as_ref()
             .map(|dv_descriptor| {
@@ -66,7 +75,7 @@ impl DvInfo {
         &self,
         engine: &dyn Engine,
         table_root: &url::Url,
-    ) -> DeltaResult<Option<Vec<bool>>> {
+    ) -> KernelResult<Option<Vec<bool>>> {
         let dv_treemap = self.get_treemap(engine, table_root)?;
         Ok(dv_treemap.map(deletion_treemap_to_bools))
     }
@@ -76,7 +85,7 @@ impl DvInfo {
         &self,
         engine: &dyn Engine,
         table_root: &url::Url,
-    ) -> DeltaResult<Option<Vec<u64>>> {
+    ) -> KernelResult<Option<Vec<u64>>> {
         self.deletion_vector
             .as_ref()
             .map(|dv| {
@@ -95,7 +104,7 @@ pub fn transform_to_logical(
     physical_schema: &SchemaRef,
     logical_schema: &Schema,
     transform: Option<ExpressionRef>,
-) -> DeltaResult<Box<dyn EngineData>> {
+) -> KernelResult<Box<dyn EngineData>> {
     match transform {
         Some(transform) => engine
             .evaluation_handler()
@@ -129,7 +138,11 @@ pub struct ScanFile {
     pub partition_values: HashMap<String, String>,
 }
 
-pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile) -> bool;
+pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile);
+
+/// Like [`ScanCallback`], but returns `false` to stop the visit of the remaining files of the
+/// batch.
+pub type StoppableScanCallback<T> = fn(context: &mut T, scan_file: ScanFile) -> bool;
 
 /// Request that the kernel call a callback on each valid file that needs to be read for the
 /// scan.
@@ -156,7 +169,27 @@ pub type ScanCallback<T> = fn(context: &mut T, scan_file: ScanFile) -> bool;
 /// }
 /// ```
 impl ScanMetadata {
-    pub fn visit_scan_files<T>(&self, context: T, callback: ScanCallback<T>) -> DeltaResult<T> {
+    pub fn visit_scan_files<T>(&self, context: T, callback: ScanCallback<T>) -> KernelResult<T> {
+        self.visit_scan_files_with(context, |context, scan_file| {
+            callback(context, scan_file);
+            true
+        })
+    }
+
+    /// Like [`ScanMetadata::visit_scan_files`], but the callback can stop the visit.
+    pub fn visit_scan_files_until<T>(
+        &self,
+        context: T,
+        callback: StoppableScanCallback<T>,
+    ) -> KernelResult<T> {
+        self.visit_scan_files_with(context, callback)
+    }
+
+    fn visit_scan_files_with<T>(
+        &self,
+        context: T,
+        callback: impl FnMut(&mut T, ScanFile) -> bool,
+    ) -> KernelResult<T> {
         let mut visitor = ScanFileVisitor {
             callback,
             transforms: &self.scan_file_transforms,
@@ -167,12 +200,12 @@ impl ScanMetadata {
     }
 }
 // add some visitor magic for engines
-struct ScanFileVisitor<'a, T> {
-    callback: ScanCallback<T>,
+struct ScanFileVisitor<'a, T, F> {
+    callback: F,
     transforms: &'a [Option<ExpressionRef>],
     context: T,
 }
-impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
+impl<T, F: FnMut(&mut T, ScanFile) -> bool> FilteredRowVisitor for ScanFileVisitor<'_, T, F> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> =
             LazyLock::new(|| SCAN_ROW_SCHEMA.leaves(None));
@@ -182,10 +215,10 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
         &mut self,
         getters: &[&'a dyn GetData<'a>],
         rows: RowIndexIterator<'_>,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         require!(
             getters.len() == 14,
-            Error::InternalError(format!(
+            KernelError::InternalError(format!(
                 "Wrong number of ScanFileVisitor getters: {}",
                 getters.len()
             ))
@@ -207,7 +240,7 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 
                 let dv_index = SCAN_ROW_SCHEMA
                     .index_of("deletionVector")
-                    .ok_or_else(|| Error::missing_column("deletionVector"))?;
+                    .ok_or_else(|| KernelError::missing_column("deletionVector"))?;
                 let deletion_vector = visit_deletion_vector_at(row_index, &getters[dv_index..])?;
                 let dv_info = DvInfo { deletion_vector };
                 let partition_values =
@@ -221,9 +254,8 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
                     transform: get_transform_for_row(row_index, self.transforms),
                     partition_values,
                 };
-                let should_continue = (self.callback)(&mut self.context, scan_file);
-                if !should_continue {
-                    return Ok(());
+                if !(self.callback)(&mut self.context, scan_file) {
+                    break;
                 }
             }
         }
@@ -233,16 +265,40 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::actions::get_commit_schema;
-    use crate::scan::state::ScanFile;
+    use rstest::rstest;
+
+    use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+    use crate::scan::state::{DvInfo, ScanFile};
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
+    use crate::scan::COMMIT_READ_SCHEMA;
+    use crate::KernelError;
+
+    #[rstest]
+    #[case::negative(-1)]
+    #[case::minimum(i64::MIN)]
+    fn test_cardinality_rejects_negative_count(#[case] cardinality: i64) {
+        let dv_info = DvInfo::from(DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::Inline,
+            path_or_inline_dv: String::new(),
+            offset: None,
+            size_in_bytes: 0,
+            cardinality,
+        });
+
+        let error = dv_info.cardinality().unwrap_err();
+        assert!(matches!(&error, KernelError::DeletionVector(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Deletion Vector error: cardinality must be non-negative"
+        );
+    }
 
     #[derive(Clone)]
     struct TestContext {
         id: usize,
     }
 
-    fn validate_visit(context: &mut TestContext, scan_file: ScanFile) -> bool {
+    fn validate_visit(context: &mut TestContext, scan_file: ScanFile) {
         assert_eq!(
             scan_file.path,
             "part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet"
@@ -256,19 +312,19 @@ mod tests {
             Some(&"2017-12-10".to_string())
         );
         assert_eq!(scan_file.partition_values.get("non-existent"), None);
+        assert_eq!(scan_file.dv_info.cardinality().unwrap(), Some(2_u64));
         assert!(scan_file.dv_info.deletion_vector.is_some());
         let dv = scan_file.dv_info.deletion_vector.unwrap();
-        assert_eq!(dv.unique_id(), "uvBn[lx{q8@P<9BNH/isA@1");
+        assert_eq!(dv.legacy_unique_id(), "uvBn[lx{q8@P<9BNH/isA@1");
         assert!(scan_file.transform.is_none());
         assert_eq!(context.id, 2);
-        true
     }
 
     #[test]
     fn test_simple_visit_scan_metadata() {
         let context = TestContext { id: 2 };
         run_with_validate_callback(
-            vec![add_batch_simple(get_commit_schema().clone())],
+            vec![add_batch_simple(COMMIT_READ_SCHEMA.clone())],
             None, // not testing schema
             None, // not testing transform
             &[true, false],

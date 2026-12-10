@@ -12,13 +12,26 @@
 
 use std::collections::HashSet;
 
+use tracing::warn;
+use url::Url;
+
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::engine_data::{GetData, TypedGetData};
 use crate::log_replay::FileActionKey;
-use crate::DeltaResult;
+use crate::KernelResult;
+
+/// Information we want to return to the add-dedup about file related actions
+pub(crate) struct FileActionInfo {
+    /// A key that uniquely identifies the file, includes the path and dv info
+    pub(crate) key: FileActionKey,
+    /// The size of the file. Might be 0 for removes
+    pub(crate) size: u64,
+    /// If this action was an add
+    pub(crate) is_add: bool,
+}
 
 pub(crate) trait Deduplicator {
-    /// Extracts a file action key from the data. Returns `(key, is_add)` if found.
+    /// Extracts a file action key from the data. Returns a `FileActionInfo` if found.
     ///
     /// TODO: Remove the skip_removes field in the future. The caller is responsible for using the
     /// correct Deduplicator instance depending on whether the batch belongs to a commit or to a
@@ -28,7 +41,7 @@ pub(crate) trait Deduplicator {
         i: usize,
         getters: &[&'a dyn GetData<'a>],
         skip_removes: bool,
-    ) -> DeltaResult<Option<(FileActionKey, bool)>>;
+    ) -> KernelResult<Option<FileActionInfo>>;
 
     /// Checks if this file has been seen. When `is_log_batch() = true`, updates the hashmap
     /// to track new files. Returns `true` if the file should be filtered out.
@@ -38,6 +51,11 @@ pub(crate) trait Deduplicator {
     /// (read-only).
     fn is_log_batch(&self) -> bool;
 
+    /// The table root against which [`Self::extract_dv_unique_id`] normalizes deletion-vector
+    /// identities. `Some` iff adaptiveMetadata is enabled; `None` keeps the legacy
+    /// storage-type-prefixed identity.
+    fn dv_normalization_root(&self) -> Option<&Url>;
+
     /// Extracts the deletion vector unique ID if it exists.
     ///
     /// This function retrieves the necessary fields for constructing a deletion vector unique ID
@@ -46,12 +64,20 @@ pub(crate) trait Deduplicator {
     /// - `dv_start_index + 1` retrieves the path or inline deletion vector
     ///   (`deletionVector.pathOrInlineDv`).
     /// - `dv_start_index + 2` retrieves the optional offset (`deletionVector.offset`).
+    ///
+    /// When [`Self::dv_normalization_root`] is `Some`, the id is the normalized object identity, so
+    /// an `add` and `remove` that encode the same DV file under different storage types match.
+    ///
+    /// # Errors
+    ///
+    /// Under normalization, returns [`crate::KernelError::DeletionVector`] for an unknown storage
+    /// type or a malformed DV path.
     fn extract_dv_unique_id<'a>(
         &self,
         i: usize,
         getters: &[&'a dyn GetData<'a>],
         dv_start_index: usize,
-    ) -> DeltaResult<Option<String>> {
+    ) -> KernelResult<Option<String>> {
         let Some(storage_type) =
             getters[dv_start_index].get_opt(i, "deletionVector.storageType")?
         else {
@@ -60,11 +86,13 @@ pub(crate) trait Deduplicator {
         let path_or_inline = getters[dv_start_index + 1].get(i, "deletionVector.pathOrInlineDv")?;
         let offset = getters[dv_start_index + 2].get_opt(i, "deletionVector.offset")?;
 
-        Ok(Some(DeletionVectorDescriptor::unique_id_from_parts(
+        DeletionVectorDescriptor::unique_id_with_root(
             storage_type,
             path_or_inline,
             offset,
-        )))
+            self.dv_normalization_root(),
+        )
+        .map(Some)
     }
 }
 
@@ -79,7 +107,10 @@ pub(crate) trait Deduplicator {
 pub(crate) struct CheckpointDeduplicator<'a> {
     seen_file_keys: &'a HashSet<FileActionKey>,
     add_path_index: usize,
+    add_size_index: usize,
     add_dv_start_index: usize,
+    /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
+    dv_normalization_root: Option<Url>,
 }
 
 impl<'a> CheckpointDeduplicator<'a> {
@@ -87,12 +118,16 @@ impl<'a> CheckpointDeduplicator<'a> {
     pub(crate) fn try_new(
         seen_file_keys: &'a HashSet<FileActionKey>,
         add_path_index: usize,
+        add_size_index: usize,
         add_dv_start_index: usize,
-    ) -> DeltaResult<Self> {
+        dv_normalization_root: Option<Url>,
+    ) -> KernelResult<Self> {
         Ok(CheckpointDeduplicator {
             seen_file_keys,
             add_path_index,
+            add_size_index,
             add_dv_start_index,
+            dv_normalization_root,
         })
     }
 }
@@ -104,12 +139,26 @@ impl Deduplicator for CheckpointDeduplicator<'_> {
         i: usize,
         getters: &[&'b dyn GetData<'b>],
         _skip_removes: bool,
-    ) -> DeltaResult<Option<(FileActionKey, bool)>> {
+    ) -> KernelResult<Option<FileActionInfo>> {
         let Some(path) = getters[self.add_path_index].get_str(i, "add.path")? else {
             return Ok(None);
         };
         let dv_unique_id = self.extract_dv_unique_id(i, getters, self.add_dv_start_index)?;
-        Ok(Some((FileActionKey::new(path, dv_unique_id), true)))
+        let size = match getters[self.add_size_index].get_long(i, "add.size")? {
+            Some(s) => u64::try_from(s).unwrap_or_else(|e| {
+                warn!("Could not convert add.size {s} to u64: {e}");
+                0
+            }),
+            None => {
+                warn!("Add action without required size field");
+                0
+            }
+        };
+        Ok(Some(FileActionInfo {
+            key: FileActionKey::new(path, dv_unique_id),
+            size,
+            is_add: true,
+        }))
     }
 
     /// Read-only check against seen set. Returns `true` if file should be filtered out.
@@ -120,5 +169,9 @@ impl Deduplicator for CheckpointDeduplicator<'_> {
     /// Always `false` - checkpoint batches never update the seen set.
     fn is_log_batch(&self) -> bool {
         false
+    }
+
+    fn dv_normalization_root(&self) -> Option<&Url> {
+        self.dv_normalization_root.as_ref()
     }
 }

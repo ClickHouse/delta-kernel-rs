@@ -4,6 +4,9 @@
 //! snapshot creation, scans, and transactions. Metrics are collected during operations
 //! and reported as events via the `MetricsReporter` trait.
 //!
+//! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
+//! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
+//!
 //! Each operation (Snapshot, Transaction, Scan) is assigned a unique operation ID ([`MetricId`])
 //! when it starts, and all subsequent events for that operation reference this ID.
 //! This allows reporters to correlate events and track operation lifecycles.
@@ -11,7 +14,6 @@
 //! # Example: Implementing a Custom MetricsReporter
 //!
 //! ```
-//! use std::sync::Arc;
 //! use delta_kernel::metrics::{MetricsReporter, MetricEvent};
 //!
 //! #[derive(Debug)]
@@ -20,14 +22,14 @@
 //! impl MetricsReporter for LoggingReporter {
 //!     fn report(&self, event: MetricEvent) {
 //!         match event {
-//!             MetricEvent::LogSegmentLoaded { operation_id, duration, num_commit_files, .. } => {
-//!                 println!("Log segment loaded in {:?}: {} commits", duration, num_commit_files);
+//!             MetricEvent::LogSegmentLoadSuccess(e) => {
+//!                 println!("Log segment loaded in {:?}: {} commits", e.duration, e.num_commit_files);
 //!             }
-//!             MetricEvent::SnapshotCompleted { operation_id, version, total_duration } => {
-//!                 println!("Snapshot completed: v{} in {:?}", version, total_duration);
+//!             MetricEvent::SnapshotBuildSuccess(e) => {
+//!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
-//!             MetricEvent::SnapshotFailed { operation_id, duration } => {
-//!                 println!("Snapshot failed: {} after {:?}", operation_id, duration);
+//!             MetricEvent::SnapshotBuildFailure(e) => {
+//!                 println!("Snapshot failed: {}", e.operation_id);
 //!             }
 //!             _ => {}
 //!         }
@@ -57,26 +59,55 @@
 //! }
 //! ```
 //!
-//! # Storage Metrics
+//! # Handler Metrics
 //!
-//! Storage operations (list, read, copy) are automatically instrumented when using
-//! `DefaultEngine` with a metrics reporter. The default storage handler implementation
-//! emits `StorageListCompleted`, `StorageReadCompleted`, and `StorageCopyCompleted`
-//! events that track latencies at the storage layer.
+//! Storage, JSON, and Parquet handler operations emit one event per read or copy
+//! operation, fired when the returned iterator is exhausted or dropped:
+//! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` for storage,
+//! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
+//! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
+//! in [`MeteredStorageHandler`], [`MeteredJsonHandler`], and [`MeteredParquetHandler`]
+//! at construction; any other engine gets the same coverage by wrapping its [`Engine`]
+//! in [`MeteredDeltaEngine`].
 //!
-//! These metrics are standalone and track aggregate storage performance without
+//! These metrics are standalone and track aggregate handler performance without
 //! correlating to specific Snapshot/Transaction operations.
+//!
+//! [`Engine`]: crate::Engine
 
-mod events;
+pub(crate) mod events;
+mod frame_reporter;
+mod metered_engine;
+mod metered_json;
+mod metered_parquet;
+mod metered_storage;
+mod precounted_metrics_iterator;
 pub(crate) mod reporter;
+mod streaming_metrics_iterator;
 
 use std::sync::Arc;
 
-pub use events::{MetricEvent, MetricId, ScanType};
-pub use reporter::{
-    emit_json_read_completed, emit_parquet_read_completed, LoggingMetricsReporter, MetricsReporter,
-    ReportGeneratorLayer,
+pub use events::{
+    emit_json_read_completed, emit_parquet_read_completed, CommitFailureReason, CrcReadSuccess,
+    DomainMetadataLoadSuccess, JsonReadCompleted, LogSegmentLoadFailure, LogSegmentLoadSuccess,
+    LogSegmentLoadType, MetricEvent, MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure,
+    ProtocolMetadataLoadSuccess, ProtocolMetadataSource, ScanMetadataCompleted, ScanType,
+    SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess,
+    SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted, StorageListCompleted,
+    StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
 };
+pub(crate) use events::{
+    emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,
+    emit_protocol_metadata_load_failure,
+};
+pub use frame_reporter::{FrameReporter, FrameReporterLayer, ENABLE_CALL_FRAME_FIELD};
+pub use metered_engine::MeteredDeltaEngine;
+pub use metered_json::MeteredJsonHandler;
+pub use metered_parquet::MeteredParquetHandler;
+pub use metered_storage::MeteredStorageHandler;
+pub(crate) use precounted_metrics_iterator::PrecountedMetricsIterator;
+pub use reporter::{LoggingMetricsReporter, MetricsReporter, ReportGeneratorLayer};
+pub(crate) use streaming_metrics_iterator::{emit_storage_span, MetricsIterator};
 use tracing::Subscriber;
 use tracing_subscriber::layer::{Layered, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;

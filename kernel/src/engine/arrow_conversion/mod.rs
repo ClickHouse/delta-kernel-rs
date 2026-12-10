@@ -27,7 +27,7 @@ use crate::arrow::datatypes::{
     SchemaRef as ArrowSchemaRef, TimeUnit,
 };
 use crate::arrow::error::ArrowError;
-use crate::error::Error;
+use crate::error::KernelError;
 use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use crate::schema::{
     ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
@@ -264,6 +264,8 @@ fn kernel_field_into_arrow(
     datatype: &DataType,
 ) -> Result<ArrowDataType, ArrowError> {
     match datatype {
+        #[cfg(feature = "udt-in-dev")]
+        DataType::UserDefined(udt) => udt.sql_type().try_into_arrow(),
         DataType::Array(a) => {
             let element_path = format!("{relative_path}.{LIST_ARRAY_ROOT}");
             let element_id = lookup_nested_field_id(ancestor, &element_path)?;
@@ -340,6 +342,8 @@ impl TryFromKernel<&MapType> for ArrowField {
 impl TryFromKernel<&DataType> for ArrowDataType {
     fn try_from_kernel(t: &DataType) -> Result<Self, ArrowError> {
         match t {
+            #[cfg(feature = "udt-in-dev")]
+            DataType::UserDefined(_) => t.physical_type().try_into_arrow(),
             DataType::Primitive(p) => {
                 match p {
                     PrimitiveType::String => Ok(ArrowDataType::Utf8),
@@ -367,6 +371,15 @@ impl TryFromKernel<&DataType> for ArrowDataType {
                     )),
                     PrimitiveType::TimestampNtz => {
                         Ok(ArrowDataType::Timestamp(TimeUnit::Microsecond, None))
+                    }
+                    PrimitiveType::Void => Ok(ArrowDataType::Null),
+                    PrimitiveType::IntervalYearMonth => Ok(ArrowDataType::Int32),
+                    PrimitiveType::IntervalDayTime => Ok(ArrowDataType::Int64),
+                    #[cfg(feature = "geo-type-in-dev")]
+                    PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => {
+                        Err(ArrowError::SchemaError(format!(
+                            "Geo types are not yet supported in the default engine: {p}"
+                        )))
                     }
                 }
             }
@@ -554,6 +567,7 @@ impl TryFromArrow<&ArrowDataType> for DataType {
             ArrowDataType::UInt32 => Ok(DataType::INTEGER),
             ArrowDataType::UInt16 => Ok(DataType::SHORT),
             ArrowDataType::UInt8 => Ok(DataType::BYTE),
+            ArrowDataType::Null => Ok(DataType::VOID),
             ArrowDataType::Float32 => Ok(DataType::FLOAT),
             ArrowDataType::Float64 => Ok(DataType::DOUBLE),
             ArrowDataType::Boolean => Ok(DataType::BOOLEAN),
@@ -564,7 +578,8 @@ impl TryFromArrow<&ArrowDataType> for DataType {
             ArrowDataType::Decimal128(p, s) => {
                 if *s < 0 {
                     return Err(ArrowError::from_external_error(
-                        Error::invalid_decimal("Negative scales are not supported in Delta").into(),
+                        KernelError::invalid_decimal("Negative scales are not supported in Delta")
+                            .into(),
                     ));
                 };
                 DataType::decimal(*p, *s as u8)
@@ -584,32 +599,41 @@ impl TryFromArrow<&ArrowDataType> for DataType {
             {
                 Ok(DataType::TIMESTAMP)
             }
+            // Millisecond is coarser than the kernel's microsecond logical timestamp, so
+            // mapping it onto the logical type is a lossless upscale (values are rescaled
+            // x1000 by the engine on read).
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, None) => Ok(DataType::TIMESTAMP_NTZ),
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, Some(tz))
+                if tz.eq_ignore_ascii_case("utc") =>
+            {
+                Ok(DataType::TIMESTAMP)
+            }
             ArrowDataType::Struct(fields) => DataType::try_struct_type_from_results(
                 fields.iter().map(|field| field.as_ref().try_into_kernel()),
             )
             .map_err(|e| ArrowError::from_external_error(e.into())),
             ArrowDataType::List(field) => Ok(ArrayType::new(
-                (*field).data_type().try_into_kernel()?,
+                DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
             .into()),
             ArrowDataType::ListView(field) => Ok(ArrayType::new(
-                (*field).data_type().try_into_kernel()?,
+                DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
             .into()),
             ArrowDataType::LargeList(field) => Ok(ArrayType::new(
-                (*field).data_type().try_into_kernel()?,
+                DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
             .into()),
             ArrowDataType::LargeListView(field) => Ok(ArrayType::new(
-                (*field).data_type().try_into_kernel()?,
+                DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
             .into()),
             ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
-                (*field).data_type().try_into_kernel()?,
+                DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
             .into()),
@@ -645,18 +669,42 @@ mod tests {
     use crate::engine::arrow_conversion::ArrowField;
     use crate::engine::arrow_data::unshredded_variant_arrow_type;
     use crate::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::schema::EdgeInterpolationAlgorithm;
     use crate::schema::{
-        ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, StructField, StructType,
+        schema, ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType,
+        StructField, StructType,
     };
     use crate::transforms::{transform_output_type, SchemaTransform};
-    use crate::utils::test_utils::{
+    use crate::unit_test_utils::{
         array_in_map_kernel_schema, assert_result_error_with_message, collect_arrow_field_metadata,
         complex_nested_with_field_ids,
     };
-    use crate::DeltaResult;
+    #[cfg(feature = "geo-type-in-dev")]
+    use crate::unit_test_utils::{geography_type, geometry_type};
+    use crate::KernelResult;
+
+    #[cfg(feature = "geo-type-in-dev")]
+    #[rstest]
+    #[case(geometry_type("EPSG:4326"))]
+    #[case(geography_type("EPSG:4326", EdgeInterpolationAlgorithm::Spherical))]
+    #[case(DataType::from(schema! {
+        nullable "g": (geometry_type("EPSG:4326")),
+    }))]
+    #[case(DataType::from(ArrayType::new(geometry_type("EPSG:4326"), true)))]
+    #[case(DataType::from(MapType::new(
+        DataType::STRING,
+        geography_type("EPSG:4326", EdgeInterpolationAlgorithm::Spherical),
+        true,
+    )))]
+    fn test_geo_type_arrow_conversion_unsupported(#[case] dt: DataType) {
+        let result: KernelResult<ArrowDataType, _> = (&dt).try_into_arrow();
+        let err = result.unwrap_err();
+        assert!(matches!(err, ArrowError::SchemaError(_)), "got: {err:?}");
+    }
 
     #[test]
-    fn test_metadata_string_conversion() -> DeltaResult<()> {
+    fn test_metadata_string_conversion() -> KernelResult<()> {
         let mut metadata = HashMap::new();
         metadata.insert("description", "hello world".to_owned());
         let struct_field = StructField::not_null("name", DataType::STRING).with_metadata(metadata);
@@ -671,8 +719,114 @@ mod tests {
         Ok(())
     }
 
+    // Delta tables can have void columns. The kernel should parse them and convert
+    // to Arrow's Null type (and back).
     #[test]
-    fn test_variant_shredded_type_fail() -> DeltaResult<()> {
+    fn test_void_type_roundtrip() -> KernelResult<()> {
+        let json = r#"
+        {
+            "name": "void_col",
+            "type": "void",
+            "nullable": true,
+            "metadata": {}
+        }
+        "#;
+
+        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
+
+        let arrow_type = ArrowDataType::try_from_kernel(&field.data_type)?;
+        assert_eq!(arrow_type, ArrowDataType::Null);
+
+        let kernel_type = DataType::try_from_arrow(&ArrowDataType::Null)?;
+        assert_eq!(kernel_type, DataType::Primitive(PrimitiveType::Void));
+
+        Ok(())
+    }
+
+    // Asserts forward direction of Interval column mapping (year-month/day-time to Int32/Int64)
+    #[rstest]
+    #[case(DataType::INTERVAL_YEAR_MONTH, ArrowDataType::Int32)]
+    #[case(DataType::INTERVAL_DAY_TIME, ArrowDataType::Int64)]
+    fn test_interval_type_arrow_conversion(
+        #[case] kernel_type: DataType,
+        #[case] expected: ArrowDataType,
+    ) -> KernelResult<()> {
+        assert_eq!(ArrowDataType::try_from_kernel(&kernel_type)?, expected);
+        Ok(())
+    }
+
+    // Millisecond-precision timestamps (e.g. from externally-written checkpoint stats)
+    // must convert like microsecond/nanosecond: UTC tz -> TIMESTAMP, no tz -> TIMESTAMP_NTZ.
+    #[test]
+    fn test_millisecond_timestamp_conversion() -> KernelResult<()> {
+        let utc = DataType::try_from_arrow(&ArrowDataType::Timestamp(
+            TimeUnit::Millisecond,
+            Some("UTC".into()),
+        ))?;
+        assert_eq!(utc, DataType::TIMESTAMP);
+
+        let ntz = DataType::try_from_arrow(&ArrowDataType::Timestamp(TimeUnit::Millisecond, None))?;
+        assert_eq!(ntz, DataType::TIMESTAMP_NTZ);
+
+        Ok(())
+    }
+
+    // void is inherently always-null, so nullable=false is semantically contradictory.
+    // We tolerate it on reads (be permissive), and the Arrow conversion still
+    // produces ArrowDataType::Null. The field retains nullable=false as-is — no coercion.
+    #[test]
+    fn test_void_type_not_nullable() -> KernelResult<()> {
+        let json = r#"
+        {
+            "name": "void_col",
+            "type": "void",
+            "nullable": false,
+            "metadata": {}
+        }
+        "#;
+
+        let field: crate::schema::StructField = serde_json::from_str(json).unwrap();
+        assert_eq!(field.data_type, DataType::Primitive(PrimitiveType::Void));
+        assert!(!field.is_nullable());
+
+        // Arrow conversion still works — produces Null type
+        let arrow_field = ArrowField::try_from_kernel(&field)?;
+        assert_eq!(arrow_field.data_type(), &ArrowDataType::Null);
+
+        // Void is always-null by definition, so nullable=false is semantically
+        // contradictory. We tolerate it on reads to avoid breaking existing tables.
+        assert!(!arrow_field.is_nullable());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_void_field_in_struct() -> KernelResult<()> {
+        // A struct schema with a void column should convert to Arrow with a Null field
+        let schema = schema! {
+            nullable "id": INTEGER,
+            nullable "void_col": VOID,
+        };
+
+        let arrow_schema = ArrowSchema::try_from_kernel(&schema)?;
+        assert_eq!(arrow_schema.fields().len(), 2);
+        assert_eq!(arrow_schema.field(0).data_type(), &ArrowDataType::Int32);
+        assert_eq!(arrow_schema.field(1).data_type(), &ArrowDataType::Null);
+        assert_eq!(arrow_schema.field(1).name(), "void_col");
+
+        // And back to kernel
+        let kernel_schema = StructType::try_from_arrow(&arrow_schema)?;
+        assert_eq!(
+            kernel_schema.field("void_col").unwrap().data_type,
+            DataType::VOID
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_shredded_type_fail() -> KernelResult<()> {
         let unshredded_variant = DataType::unshredded_variant();
         let unshredded_variant_arrow = ArrowDataType::try_from_kernel(&unshredded_variant)?;
         assert!(unshredded_variant_arrow == unshredded_variant_arrow_type());
@@ -713,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn test_try_into_arrow_threads_nested_ids_onto_arrow_schema() -> DeltaResult<()> {
+    fn test_try_into_arrow_threads_nested_ids_onto_arrow_schema() -> KernelResult<()> {
         let meta_key = ColumnMetadataKey::ColumnMappingNestedIds.as_ref();
         let fixture = complex_nested_with_field_ids(meta_key);
         let arrow_schema: ArrowSchema = (&fixture.kernel_schema).try_into_arrow()?;
@@ -743,7 +897,7 @@ mod tests {
     fn test_try_into_arrow_sets_field_ids_for_matched_nested_ids_only(
         #[case] schema: StructType,
         #[case] expected_field_ids: &[(&str, &str)],
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         let arrow_schema: ArrowSchema = (&schema).try_into_arrow()?;
         let field_ids: HashMap<String, String> =
             collect_arrow_field_metadata(&arrow_schema, PARQUET_FIELD_ID_META_KEY)
@@ -786,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recursive_field_id_transformation() -> DeltaResult<()> {
+    fn test_recursive_field_id_transformation() -> KernelResult<()> {
         // Create a complex nested structure with field IDs at multiple levels:
         // top_struct {
         //   simple_field: int (field_id=1)
@@ -804,80 +958,56 @@ mod tests {
         // }
 
         // Build nested struct
-        let inner_struct_type = StructType::try_new(vec![StructField::new(
-            "inner_field",
-            DataType::STRING,
-            false,
-        )
-        .with_metadata([(
-            ColumnMetadataKey::ParquetFieldId.as_ref(),
-            MetadataValue::Number(3),
-        )])])?;
+        let inner_struct_type = schema! {
+            (StructField::not_null("inner_field", DataType::STRING).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(3),
+            )])),
+        };
 
         // Build array element struct
-        let array_item_struct = StructType::try_new(vec![StructField::new(
-            "array_item",
-            DataType::INTEGER,
-            false,
-        )
-        .with_metadata([(
-            ColumnMetadataKey::ParquetFieldId.as_ref(),
-            MetadataValue::Number(5),
-        )])])?;
-        let array_type = ArrayType::new(DataType::Struct(Box::new(array_item_struct)), false);
+        let array_item_struct = schema! {
+            (StructField::not_null("array_item", DataType::INTEGER).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(5),
+            )])),
+        };
+        let array_type = ArrayType::new(array_item_struct, false);
 
         // Build map with struct key and struct value (both with field IDs)
-        let map_key_struct = StructType::try_new(vec![StructField::new(
-            "map_key_field",
-            DataType::STRING,
-            false,
-        )
-        .with_metadata([(
-            ColumnMetadataKey::ParquetFieldId.as_ref(),
-            MetadataValue::Number(7),
-        )])])?;
-        let map_value_struct = StructType::try_new(vec![StructField::new(
-            "map_value_field",
-            DataType::INTEGER,
-            false,
-        )
-        .with_metadata([(
-            ColumnMetadataKey::ParquetFieldId.as_ref(),
-            MetadataValue::Number(8),
-        )])])?;
-        let map_type = MapType::new(
-            DataType::Struct(Box::new(map_key_struct)),
-            DataType::Struct(Box::new(map_value_struct)),
-            false,
-        );
+        let map_key_struct = schema! {
+            (StructField::not_null("map_key_field", DataType::STRING).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(7),
+            )])),
+        };
+        let map_value_struct = schema! {
+            (StructField::not_null("map_value_field", DataType::INTEGER).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(8),
+            )])),
+        };
+        let map_type = MapType::new(map_key_struct, map_value_struct, false);
 
         // Build top-level struct
-        let top_struct = StructType::try_new(vec![
-            StructField::new("simple_field", DataType::INTEGER, false).with_metadata([(
+        let top_struct = schema! {
+            (StructField::not_null("simple_field", DataType::INTEGER).with_metadata([(
                 ColumnMetadataKey::ParquetFieldId.as_ref(),
                 MetadataValue::Number(1),
-            )]),
-            StructField::new(
-                "nested_struct",
-                DataType::Struct(Box::new(inner_struct_type)),
-                false,
-            )
-            .with_metadata([(
+            )])),
+            (StructField::not_null("nested_struct", inner_struct_type).with_metadata([(
                 ColumnMetadataKey::ParquetFieldId.as_ref(),
                 MetadataValue::Number(2),
-            )]),
-            StructField::new("array_field", DataType::Array(Box::new(array_type)), false)
-                .with_metadata([(
-                    ColumnMetadataKey::ParquetFieldId.as_ref(),
-                    MetadataValue::Number(4),
-                )]),
-            StructField::new("map_field", DataType::Map(Box::new(map_type)), false).with_metadata(
-                [(
-                    ColumnMetadataKey::ParquetFieldId.as_ref(),
-                    MetadataValue::Number(6),
-                )],
-            ),
-        ])?;
+            )])),
+            (StructField::not_null("array_field", array_type).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(4),
+            )])),
+            (StructField::not_null("map_field", map_type).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(6),
+            )])),
+        };
 
         // Convert to Arrow schema
         let arrow_schema = ArrowSchema::try_from_kernel(&top_struct)?;
@@ -923,16 +1053,14 @@ mod tests {
     /// value, the round-trip to kernel should succeed (one key is kept after translation).
     #[test]
     fn test_arrow_to_kernel_matching_field_ids_succeed() {
-        let arrow_field = ArrowField::new("a", ArrowDataType::Int32, false).with_metadata(
-            [
+        let arrow_field =
+            ArrowField::new("a", ArrowDataType::Int32, false).with_metadata(HashMap::from([
                 (PARQUET_FIELD_ID_META_KEY.to_string(), "42".to_string()),
                 (
                     ColumnMetadataKey::ParquetFieldId.as_ref().to_string(),
                     "42".to_string(),
                 ),
-            ]
-            .into(),
-        );
+            ]));
         let kernel = StructField::try_from_arrow(&arrow_field).unwrap();
         // The two arrow keys collapse to a single kernel `parquet.field.id` entry whose value is
         // a `Number`.
@@ -949,16 +1077,14 @@ mod tests {
     /// other.
     #[test]
     fn test_arrow_to_kernel_conflicting_field_ids_fail() {
-        let arrow_field = ArrowField::new("a", ArrowDataType::Int32, false).with_metadata(
-            [
+        let arrow_field =
+            ArrowField::new("a", ArrowDataType::Int32, false).with_metadata(HashMap::from([
                 (PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string()),
                 (
                     ColumnMetadataKey::ParquetFieldId.as_ref().to_string(),
                     "2".to_string(),
                 ),
-            ]
-            .into(),
-        );
+            ]));
         assert_result_error_with_message(
             StructField::try_from_arrow(&arrow_field),
             "conflicting parquet field IDs",
@@ -999,8 +1125,10 @@ mod tests {
     /// rather than silently being dropped.
     #[test]
     fn test_try_from_arrow_invalid_inner_field_id_errors() {
-        let element_field = ArrowField::new("element", ArrowDataType::Int32, true)
-            .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), "oops".to_string())].into());
+        let element_field =
+            ArrowField::new("element", ArrowDataType::Int32, true).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_string(), "oops".to_string()),
+            ]));
         let list_field = ArrowField::new("arr", ArrowDataType::List(Arc::new(element_field)), true);
         assert_result_error_with_message(
             StructField::try_from_arrow(&list_field),
@@ -1018,7 +1146,7 @@ mod tests {
     #[case::fixed_size_list(ArrowDataType::FixedSizeList(arc_elem_with_id(42), 3))]
     fn test_try_from_arrow_aggregates_nested_id_for_all_list_kinds(
         #[case] dt: ArrowDataType,
-    ) -> DeltaResult<()> {
+    ) -> KernelResult<()> {
         let arrow_field = ArrowField::new("arr", dt, true);
         let kernel = StructField::try_from_arrow(&arrow_field)?;
         assert_eq!(
@@ -1035,7 +1163,7 @@ mod tests {
     /// `Dictionary` is a transparent wrapper on the Arrow side (kernel collapses it to its value
     /// type), so a nested-ids walker must still descend through it.
     #[test]
-    fn test_try_from_arrow_aggregates_nested_id_through_dictionary() -> DeltaResult<()> {
+    fn test_try_from_arrow_aggregates_nested_id_through_dictionary() -> KernelResult<()> {
         let arrow_dict = ArrowDataType::Dictionary(
             Box::new(ArrowDataType::Int32),
             Box::new(ArrowDataType::List(arc_elem_with_id(7))),
@@ -1053,8 +1181,9 @@ mod tests {
 
     fn arc_elem_with_id(id: i32) -> Arc<ArrowField> {
         Arc::new(
-            ArrowField::new("element", ArrowDataType::Int32, true)
-                .with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into()),
+            ArrowField::new("element", ArrowDataType::Int32, true).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()),
+            ])),
         )
     }
 }

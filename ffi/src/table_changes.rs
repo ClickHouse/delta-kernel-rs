@@ -7,7 +7,7 @@ use delta_kernel::arrow::ffi::to_ffi;
 use delta_kernel::engine::arrow_data::EngineDataArrowExt;
 use delta_kernel::table_changes::scan::{CdfReadFile, TableChangesScan};
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{DeltaResult, EngineData, Error, Version};
+use delta_kernel::{EngineData, KernelError, KernelResult, KernelResultIteratorStatic, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::debug;
 use url::Url;
@@ -16,11 +16,11 @@ use super::handle::Handle;
 use crate::engine_data::ArrowFFIData;
 use crate::expressions::kernel_visitor::{unwrap_kernel_predicate, KernelExpressionVisitorState};
 use crate::expressions::SharedExpression;
-use crate::panic::catch_panic_into_result;
 use crate::scan::EnginePredicate;
 use crate::{
     kernel_string_slice, unwrap_and_parse_path_as_url, AllocateStringFn, ExternEngine,
-    ExternResult, KernelStringSlice, NullableCvoid, SharedExternEngine, SharedSchema,
+    ExternResult, IntoExternResult, KernelStringSlice, NullableCvoid, SharedExternEngine,
+    SharedSchema,
 };
 
 #[handle_descriptor(target=TableChanges, mutable=true, sized=true)]
@@ -42,13 +42,10 @@ pub unsafe extern "C" fn table_changes_from_version(
     engine: Handle<SharedExternEngine>,
     start_version: Version,
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
+    let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        catch_panic_into_result(&engine, move || {
-            let url = unwrap_and_parse_path_as_url(path);
-            table_changes_impl(url, engine, start_version, None)
-        })
-    }
+    crate::panic::catch_panic(|| table_changes_impl(url, engine, start_version, None))
+        .into_extern_result(&engine)
 }
 
 /// Get the table changes from the specified table between two versions
@@ -68,21 +65,18 @@ pub unsafe extern "C" fn table_changes_between_versions(
     start_version: Version,
     end_version: Version,
 ) -> ExternResult<Handle<ExclusiveTableChanges>> {
+    let url = unsafe { unwrap_and_parse_path_as_url(path) };
     let engine = unsafe { engine.as_ref() };
-    unsafe {
-        catch_panic_into_result(&engine, move || {
-            let url = unwrap_and_parse_path_as_url(path);
-            table_changes_impl(url, engine, start_version, end_version.into())
-        })
-    }
+    crate::panic::catch_panic(|| table_changes_impl(url, engine, start_version, end_version.into()))
+        .into_extern_result(&engine)
 }
 
 fn table_changes_impl(
-    url: DeltaResult<Url>,
+    url: KernelResult<Url>,
     extern_engine: &dyn ExternEngine,
     start_version: Version,
     end_version: Option<Version>,
-) -> DeltaResult<Handle<ExclusiveTableChanges>> {
+) -> KernelResult<Handle<ExclusiveTableChanges>> {
     let table_changes = TableChanges::try_new(
         url?,
         extern_engine.engine().as_ref(),
@@ -171,19 +165,15 @@ pub unsafe extern "C" fn table_changes_scan(
     engine: Handle<SharedExternEngine>,
     predicate: Option<&mut EnginePredicate>,
 ) -> ExternResult<Handle<SharedTableChangesScan>> {
-    let engine = unsafe { engine.as_ref() };
     let table_changes = unsafe { table_changes.into_inner() };
-    unsafe {
-        catch_panic_into_result(&engine, move || {
-            table_changes_scan_impl(*table_changes, predicate)
-        })
-    }
+    crate::panic::catch_panic(|| table_changes_scan_impl(*table_changes, predicate))
+        .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_impl(
     table_changes: TableChanges,
     predicate: Option<&mut EnginePredicate>,
-) -> DeltaResult<Handle<SharedTableChangesScan>> {
+) -> KernelResult<Handle<SharedTableChangesScan>> {
     let mut scan_builder = table_changes.into_scan_builder();
     if let Some(predicate) = predicate {
         let mut visitor_state = KernelExpressionVisitorState::default();
@@ -247,7 +237,7 @@ pub unsafe extern "C" fn table_changes_scan_physical_schema(
     table_changes_scan.physical_schema().clone().into()
 }
 
-type TableChangesData = Mutex<Box<dyn Iterator<Item = DeltaResult<Box<dyn EngineData>>> + Send>>;
+type TableChangesData = Mutex<KernelResultIteratorStatic<Box<dyn EngineData>>>;
 
 pub struct ScanTableChangesIterator {
     data: TableChangesData,
@@ -277,18 +267,16 @@ pub unsafe extern "C" fn table_changes_scan_execute(
 ) -> ExternResult<Handle<SharedScanTableChangesIterator>> {
     let table_changes_scan = unsafe { table_changes_scan.as_ref() };
     let engine = unsafe { engine.clone_as_arc() };
-    let engine_for_impl = engine.clone();
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), move || {
-            table_changes_scan_execute_impl(table_changes_scan, engine_for_impl)
-        })
-    }
+    crate::panic::catch_panic(|| {
+        table_changes_scan_execute_impl(table_changes_scan, engine.clone())
+    })
+    .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_execute_impl(
     table_changes_scan: &TableChangesScan,
     engine: Arc<dyn ExternEngine>,
-) -> DeltaResult<Handle<SharedScanTableChangesIterator>> {
+) -> KernelResult<Handle<SharedScanTableChangesIterator>> {
     let table_changes_iter = table_changes_scan.execute(engine.engine().clone())?;
     let data = ScanTableChangesIterator {
         data: Mutex::new(Box::new(table_changes_iter)),
@@ -324,18 +312,17 @@ pub unsafe extern "C" fn scan_table_changes_next(
     data: Handle<SharedScanTableChangesIterator>,
 ) -> ExternResult<*mut ArrowFFIData> {
     let data = unsafe { data.as_ref() };
-    unsafe {
-        catch_panic_into_result(&data.engine.as_ref(), move || {
-            scan_table_changes_next_impl(data)
-        })
-    }
+    crate::panic::catch_panic(|| scan_table_changes_next_impl(data))
+        .into_extern_result(&data.engine.as_ref())
 }
 
-fn scan_table_changes_next_impl(data: &ScanTableChangesIterator) -> DeltaResult<*mut ArrowFFIData> {
+fn scan_table_changes_next_impl(
+    data: &ScanTableChangesIterator,
+) -> KernelResult<*mut ArrowFFIData> {
     let mut data = data
         .data
         .lock()
-        .map_err(|_| Error::generic("poisoned scan table changes iterator mutex"))?;
+        .map_err(|_| KernelError::generic("poisoned scan table changes iterator mutex"))?;
 
     let Some(data) = data.next().transpose()? else {
         return Ok(std::ptr::null_mut());
@@ -352,7 +339,7 @@ fn scan_table_changes_next_impl(data: &ScanTableChangesIterator) -> DeltaResult<
     })))
 }
 
-type CdfReadFiles = Mutex<Box<dyn Iterator<Item = DeltaResult<CdfReadFile>> + Send>>;
+type CdfReadFiles = Mutex<Box<dyn Iterator<Item = KernelResult<CdfReadFile>> + Send>>;
 
 /// An iterator over the data files of a table changes scan, which the engine reads itself.
 pub struct TableChangesScanFilesIterator {
@@ -400,18 +387,16 @@ pub unsafe extern "C" fn table_changes_scan_files_iter_init(
 ) -> ExternResult<Handle<SharedTableChangesScanFilesIterator>> {
     let table_changes_scan = unsafe { table_changes_scan.as_ref() };
     let engine = unsafe { engine.clone_as_arc() };
-    let engine_for_impl = engine.clone();
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), move || {
-            table_changes_scan_files_iter_init_impl(table_changes_scan, engine_for_impl)
-        })
-    }
+    crate::panic::catch_panic(|| {
+        table_changes_scan_files_iter_init_impl(table_changes_scan, engine.clone())
+    })
+    .into_extern_result(&engine.as_ref())
 }
 
 fn table_changes_scan_files_iter_init_impl(
     table_changes_scan: &TableChangesScan,
     engine: Arc<dyn ExternEngine>,
-) -> DeltaResult<Handle<SharedTableChangesScanFilesIterator>> {
+) -> KernelResult<Handle<SharedTableChangesScanFilesIterator>> {
     let files = table_changes_scan.scan_files(engine.engine().clone())?;
     let iter = TableChangesScanFilesIterator {
         files: Mutex::new(Box::new(files)),
@@ -434,22 +419,19 @@ pub unsafe extern "C" fn table_changes_scan_files_next(
     callback: CCdfScanFileCallback,
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    unsafe {
-        catch_panic_into_result(&data.engine.as_ref(), move || {
-            table_changes_scan_files_next_impl(data, engine_context, callback)
-        })
-    }
+    crate::panic::catch_panic(|| table_changes_scan_files_next_impl(data, engine_context, callback))
+        .into_extern_result(&data.engine.as_ref())
 }
 
 fn table_changes_scan_files_next_impl(
     data: &TableChangesScanFilesIterator,
     engine_context: NullableCvoid,
     callback: CCdfScanFileCallback,
-) -> DeltaResult<bool> {
+) -> KernelResult<bool> {
     let mut files = data
         .files
         .lock()
-        .map_err(|_| Error::generic("poisoned table changes scan files iterator mutex"))?;
+        .map_err(|_| KernelError::generic("poisoned table changes scan files iterator mutex"))?;
     let Some(file) = files.next().transpose()? else {
         return Ok(false);
     };
@@ -493,14 +475,12 @@ mod tests {
     use delta_kernel::arrow::util::pretty::pretty_format_batches;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
-    use delta_kernel::engine::default::DefaultEngineBuilder;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
-    use delta_kernel::object_store::DynObjectStore;
-    #[cfg(any(not(feature = "arrow-57"), feature = "arrow-58"))]
-    use delta_kernel::object_store::ObjectStoreExt as _;
-    use delta_kernel::schema::{DataType, StructField, StructType};
-    use delta_kernel::Engine;
+    use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
+    use delta_kernel::schema::{schema_ref, StructType};
+    use delta_kernel::{Engine, KernelResult};
+    use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_ffi::engine_data::get_engine_data;
     use itertools::Itertools;
     use test_utils::{
@@ -567,7 +547,7 @@ mod tests {
         storage: &DynObjectStore,
         version: u64,
         file: String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         let metadata = storage.head(&Path::from(file.as_ref())).await?;
         add_commit(
             table_root,
@@ -589,7 +569,7 @@ mod tests {
         storage: &DynObjectStore,
         version: u64,
         file: String,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         let metadata = storage.head(&Path::from(file.as_ref())).await?;
         add_commit(
             table_root,
@@ -610,30 +590,30 @@ mod tests {
         storage: &DynObjectStore,
         file: String,
         batch: &RecordBatch,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> KernelResult<()> {
         storage
             .put(&Path::from(file), record_batch_to_bytes(batch).into())
             .await?;
         Ok(())
     }
 
-    pub fn generate_batch_with_id(start_i: i32) -> Result<RecordBatch, ArrowError> {
+    pub fn generate_batch_with_id(start_i: i32) -> KernelResult<RecordBatch, ArrowError> {
         generate_batch(vec![
-            ("id", vec![start_i, start_i + 1, start_i + 2].into_array()),
-            ("val", vec!["a", "b", "c"].into_array()),
+            (
+                "id",
+                vec![start_i, start_i + 1, start_i + 2].into_arrow_array(),
+            ),
+            ("val", vec!["a", "b", "c"].into_arrow_array()),
         ])
     }
 
     pub fn get_batch_schema() -> Arc<StructType> {
-        Arc::new(
-            StructType::try_new(vec![
-                StructField::nullable("id", DataType::INTEGER),
-                StructField::nullable("val", DataType::STRING),
-                StructField::nullable("_change_type", DataType::STRING),
-                StructField::nullable("_commit_version", DataType::INTEGER),
-            ])
-            .unwrap(),
-        )
+        schema_ref! {
+            nullable "id": INTEGER,
+            nullable "val": STRING,
+            nullable "_change_type": STRING,
+            nullable "_commit_version": INTEGER,
+        }
     }
 
     fn check_columns_in_schema(fields: &[&str], schema: &StructType) -> bool {
@@ -643,7 +623,7 @@ mod tests {
     fn read_scan(
         scan: &TableChangesScan,
         engine: Arc<dyn Engine>,
-    ) -> DeltaResult<Vec<RecordBatch>> {
+    ) -> KernelResult<Vec<RecordBatch>> {
         let scan_results = scan.execute(engine)?;
         scan_results
             .map(EngineDataArrowExt::try_into_record_batch)
@@ -685,7 +665,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_getters() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_getters() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -773,7 +753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_scan() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_scan() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -830,7 +810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_scan_iterator() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_scan_iterator() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -911,7 +891,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_changes_between_commits() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_table_changes_between_commits() -> KernelResult<()> {
         let storage = Arc::new(InMemory::new());
 
         let batch = generate_batch_with_id(1)?;
@@ -947,12 +927,12 @@ mod tests {
         let batches: Vec<RecordBatch> = batches.into_iter().flatten().collect();
         let filtered_batches: Vec<RecordBatch> = filter_batches(batches);
 
-        let table_schema = Arc::new(StructType::try_new(vec![
-            StructField::nullable("id", DataType::INTEGER),
-            StructField::nullable("val", DataType::STRING),
-            StructField::nullable("_change_type", DataType::STRING),
-            StructField::nullable("_commit_version", DataType::INTEGER),
-        ])?);
+        let table_schema = schema_ref! {
+            nullable "id": INTEGER,
+            nullable "val": STRING,
+            nullable "_change_type": STRING,
+            nullable "_commit_version": INTEGER,
+        };
         let expected = &ArrowEngineData::new(RecordBatch::try_new(
             Arc::new(table_schema.as_ref().try_into_arrow()?),
             vec![

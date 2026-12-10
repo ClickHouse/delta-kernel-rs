@@ -10,18 +10,16 @@ use delta_kernel::arrow::array::{
 };
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
-#[cfg(feature = "default-engine-base")]
-use delta_kernel::DeltaResult;
 use delta_kernel::EngineData;
+#[cfg(feature = "default-engine-base")]
+use delta_kernel::KernelResult;
 
 use super::handle::Handle;
 #[cfg(feature = "default-engine-base")]
 use crate::error::AllocateErrorFn;
-#[cfg(feature = "default-engine-base")]
-use crate::panic::catch_panic_into_result;
 use crate::ExclusiveEngineData;
 #[cfg(feature = "default-engine-base")]
-use crate::{ExternResult, SharedExternEngine};
+use crate::{ExternResult, IntoExternResult, SharedExternEngine};
 
 /// Get the number of rows in an engine data
 ///
@@ -79,9 +77,14 @@ impl ArrowFFIData {
     /// The returned `ArrowFFIData` owns the exported data. The caller is responsible for
     /// either importing it (via `from_ffi`) or dropping it (the `Drop` impls on
     /// `FFI_ArrowArray`/`FFI_ArrowSchema` call their release callbacks).
-    pub fn try_from_engine_data(data: Box<dyn EngineData>) -> DeltaResult<Self> {
+    pub fn try_from_engine_data(data: Box<dyn EngineData>) -> KernelResult<Self> {
         let record_batch = data.try_into_record_batch()?;
-        let sa: StructArray = record_batch.into();
+        Self::try_from_record_batch(record_batch)
+    }
+
+    /// Export a `RecordBatch` as Arrow C Data Interface structs.
+    pub fn try_from_record_batch(batch: RecordBatch) -> KernelResult<Self> {
+        let sa: StructArray = batch.into();
         let array_data: ArrayData = sa.into();
         let array = FFI_ArrowArray::new(&array_data);
         let schema = FFI_ArrowSchema::try_from(array_data.data_type())?;
@@ -97,24 +100,20 @@ impl ArrowFFIData {
 ///
 /// # Safety
 /// data_handle must be a valid ExclusiveEngineData as read by the
-/// [`delta_kernel::engine::default::DefaultEngine`] obtained from `get_default_engine`.
+/// [`delta_kernel_default_engine::DefaultEngine`] obtained from `get_default_engine`.
 #[cfg(feature = "default-engine-base")]
 #[no_mangle]
 pub unsafe extern "C" fn get_raw_arrow_data(
     data: Handle<ExclusiveEngineData>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<*mut ArrowFFIData> {
-    unsafe {
-        catch_panic_into_result(&engine.as_ref(), || {
-            // TODO(frj): This consumes the handle. Is that what we really want?
-            let data = data.into_inner();
-            get_raw_arrow_data_impl(data)
-        })
-    }
+    // TODO(frj): This consumes the handle. Is that what we really want?
+    let data = unsafe { data.into_inner() };
+    crate::panic::catch_panic(|| get_raw_arrow_data_impl(data)).into_extern_result(&engine.as_ref())
 }
 
 #[cfg(feature = "default-engine-base")]
-fn get_raw_arrow_data_impl(data: Box<dyn EngineData>) -> DeltaResult<*mut ArrowFFIData> {
+fn get_raw_arrow_data_impl(data: Box<dyn EngineData>) -> KernelResult<*mut ArrowFFIData> {
     Ok(Box::into_raw(Box::new(ArrowFFIData::try_from_engine_data(
         data,
     )?)))
@@ -154,7 +153,7 @@ pub unsafe extern "C" fn free_arrow_ffi_data(result: *mut ArrowFFIData) {
 /// # Safety
 /// - `array` must be a valid FFI_ArrowArray
 /// - `schema` must be a valid pointer to a FFI_ArrowSchema
-/// - `engine` must be a valid Handle to a SharedExternEngine
+/// - `allocate_error` must be a valid error allocation function
 #[cfg(feature = "default-engine-base")]
 #[no_mangle]
 pub unsafe extern "C" fn get_engine_data(
@@ -162,14 +161,15 @@ pub unsafe extern "C" fn get_engine_data(
     schema: &FFI_ArrowSchema,
     allocate_error: AllocateErrorFn,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
-    unsafe { catch_panic_into_result(&allocate_error, || get_engine_data_impl(array, schema)) }
+    crate::panic::catch_panic(|| get_engine_data_impl(array, schema))
+        .into_extern_result(&allocate_error)
 }
 
 #[cfg(feature = "default-engine-base")]
 unsafe fn get_engine_data_impl(
     array: FFI_ArrowArray,
     schema: &FFI_ArrowSchema,
-) -> DeltaResult<Handle<ExclusiveEngineData>> {
+) -> KernelResult<Handle<ExclusiveEngineData>> {
     let array_data = unsafe { arrow::array::ffi::from_ffi(array, schema) };
     let record_batch: RecordBatch = StructArray::from(array_data?).into();
     let arrow_engine_data: ArrowEngineData = record_batch.into();
@@ -203,6 +203,12 @@ mod tests {
     fn free_null_is_safe() {
         // Mirrors the convention enforced by `free_scan_metadata_arrow_result`.
         unsafe { free_arrow_ffi_data(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn empty_arrow_ffi_data_carries_no_release_callback() {
+        // The invariant `import_ffi_array` relies on to detect an unpopulated result slot.
+        assert!(ArrowFFIData::empty().array.is_released());
     }
 
     #[test]

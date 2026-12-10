@@ -1,28 +1,243 @@
-//! Snapshot-loading and on-demand API metrics tests.
+//! Metrics tests for snapshot loading and on-demand snapshot APIs.
 //!
-//! Covers all major log-segment shapes (delta-only, V1 checkpoint, log compaction, CRC
-//! fast-path, CRC at prior version, checkpoint with tail commits) plus on-demand API calls
-//! (`get_domain_metadata`) that incur additional I/O after a snapshot is already built.
+//! Each test builds a table in a known state, attaches a `CountingReporter`, and asserts the
+//! exact metric counters a real connector would observe.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::engine::default::DefaultEngineBuilder;
+#[cfg(feature = "internal-api")]
+use delta_kernel::crc::Crc;
 use delta_kernel::engine::to_json_bytes;
+use delta_kernel::metrics::SnapshotLoadType;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::ObjectStoreExt as _;
+use delta_kernel::snapshot::IncrementalReplay;
+#[cfg(feature = "internal-api")]
+use delta_kernel::snapshot::{PublicationWatermark, SnapshotHint, SnapshotHintFreshness};
 use delta_kernel::transaction::create_table::create_table;
-use delta_kernel::{DeltaResult, Snapshot};
-use test_utils::{insert_data, test_table_setup_mt};
+use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::transaction::UpdateTableOperation;
+#[cfg(feature = "internal-api")]
+use delta_kernel::LogPath;
+use delta_kernel::{KernelResult, Snapshot};
+use rstest::rstest;
+use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+#[cfg(feature = "internal-api")]
+use test_utils::table_builder::{FeatureSet, LastCheckpointHintState};
+use test_utils::{
+    insert_data, test_table_setup, test_table_setup_mt, CountingReporter, SnapshotCompletionStatus,
+};
 use url::Url;
 
 use super::{
     insert_rows, measuring_engine, setup_table_with_v1_checkpoint, simple_schema, LogState,
     TestTableBuilder,
 };
+
+fn assert_full_snapshot_completed(reporter: &CountingReporter) {
+    assert_eq!(
+        reporter
+            .snapshot_completion_count(SnapshotCompletionStatus::Success, SnapshotLoadType::Full,),
+        1
+    );
+}
+
+#[cfg(feature = "internal-api")]
+#[test]
+fn external_snapshot_hint_api_builds_without_storage_io() -> KernelResult<()> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .with_data(1, 1)
+        .build()?;
+    let (engine, reporter, _guard) = measuring_engine(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let log_paths = snapshot
+        .log_segment()
+        .listed
+        .ascending_commit_files
+        .iter()
+        .map(|path| LogPath::try_new(path.location.clone()))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let hint = SnapshotHint::try_new(
+        table.table_root(),
+        snapshot.version(),
+        PublicationWatermark::InferFromLogPaths,
+        log_paths,
+        snapshot.table_configuration().protocol().clone(),
+        snapshot.table_configuration().metadata().clone(),
+        snapshot.log_segment().checkpoint_hint().cloned(),
+        snapshot.crc_at_version().cloned(),
+        SnapshotHintFreshness::Latest,
+    )?;
+    reporter.reset();
+
+    let hinted = Snapshot::builder_for(table.table_root())
+        .with_snapshot_hint(hint)
+        .build(&engine)?;
+
+    assert_eq!(hinted.version(), snapshot.version());
+    assert_eq!(reporter.list_calls.get(), 0);
+    assert_eq!(reporter.json_read_calls.get(), 0);
+    assert_eq!(reporter.parquet_read_calls.get(), 0);
+    assert_eq!(
+        reporter.snapshot_completion_count(
+            SnapshotCompletionStatus::Success,
+            SnapshotLoadType::SnapshotHint,
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[cfg(feature = "internal-api")]
+#[rstest]
+#[case::commit_only(LogState::with_latest_version(2), false, IncrementalReplay::Disabled)]
+#[case::current_crc(
+    LogState::with_latest_version(2).with_crc_at([2]), false, IncrementalReplay::Disabled
+)]
+#[case::stale_crc(
+    LogState::with_latest_version(2).with_crc_at([1]), false, IncrementalReplay::Disabled
+)]
+#[case::advanced_crc(
+    LogState::with_latest_version(2).with_crc_at([1]), false, IncrementalReplay::Unlimited
+)]
+#[case::v1_checkpoint(
+    LogState::with_latest_version(2).with_checkpoint_at([1]), false, IncrementalReplay::Disabled
+)]
+#[case::v2_checkpoint(
+    LogState::with_latest_version(2).with_checkpoint_at([1]), true, IncrementalReplay::Disabled
+)]
+#[case::missing_checkpoint_hint(
+    LogState::with_latest_version(2)
+        .with_checkpoint_at([1])
+        .with_last_checkpoint_hint(LastCheckpointHintState::Missing),
+    false, IncrementalReplay::Disabled
+)]
+fn snapshot_to_hint_round_trip_without_storage_io(
+    #[case] log_state: LogState,
+    #[case] v2_checkpoint: bool,
+    #[case] replay: IncrementalReplay,
+    #[values(false, true)] historical: bool,
+) -> KernelResult<()> {
+    let features = if v2_checkpoint {
+        FeatureSet::new().v2_checkpoint()
+    } else {
+        FeatureSet::new()
+    };
+    let table = TestTableBuilder::new()
+        .with_log_state(log_state)
+        .with_features(features)
+        .with_data(1, 1)
+        .build()?;
+    let (engine, reporter, _guard) = measuring_engine(table.store().clone());
+    let mut builder = Snapshot::builder_for(table.table_root()).with_incremental_crc_replay(replay);
+    if historical {
+        builder = builder.at_version(1);
+    }
+    let snapshot = builder.build(&engine)?;
+    reporter.reset();
+
+    let hint = snapshot.to_snapshot_hint()?;
+    let rebuilt = Snapshot::builder_for(table.table_root())
+        .with_snapshot_hint(hint)
+        .build(&engine)?;
+
+    assert_eq!(rebuilt.version(), snapshot.version());
+    assert_eq!(rebuilt.schema(), snapshot.schema());
+    assert_eq!(rebuilt.log_segment().listed, snapshot.log_segment().listed);
+    assert_eq!(rebuilt.crc_at_version(), snapshot.crc_at_version());
+    assert_eq!(rebuilt.is_built_as_latest(), snapshot.is_built_as_latest());
+    assert_eq!(reporter.list_calls.get(), 0);
+    assert_eq!(reporter.storage_read_calls.get(), 0);
+    assert_eq!(reporter.json_read_calls.get(), 0);
+    assert_eq!(reporter.parquet_read_calls.get(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "internal-api")]
+#[test]
+fn external_snapshot_hint_accepts_parsed_advanced_crc() -> KernelResult<()> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_crc_at([1]))
+        .with_data(1, 1)
+        .build()?;
+    let (engine, reporter, _guard) = measuring_engine(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(&engine)?;
+    assert_eq!(
+        snapshot
+            .log_segment()
+            .listed
+            .latest_crc_file
+            .as_ref()
+            .unwrap()
+            .version,
+        1
+    );
+    let crc_bytes = serde_json::to_vec(snapshot.crc_at_version().unwrap())?;
+    let parsed_crc = Arc::new(Crc::try_from_json_bytes(&crc_bytes, snapshot.version())?);
+    let listed = &snapshot.log_segment().listed;
+    let log_paths = listed
+        .ascending_commit_files
+        .iter()
+        .chain(&listed.checkpoint_parts)
+        .chain(listed.latest_crc_file.iter())
+        .map(|path| LogPath::try_new(path.location.clone()))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let hint = SnapshotHint::try_new(
+        table.table_root(),
+        snapshot.version(),
+        PublicationWatermark::InferFromLogPaths,
+        log_paths,
+        snapshot.table_configuration().protocol().clone(),
+        snapshot.table_configuration().metadata().clone(),
+        snapshot.log_segment().checkpoint_hint().cloned(),
+        Some(parsed_crc),
+        SnapshotHintFreshness::Latest,
+    )?;
+    reporter.reset();
+
+    let hinted = Snapshot::builder_for(table.table_root())
+        .with_snapshot_hint(hint)
+        .build(&engine)?;
+
+    assert_eq!(hinted.crc_at_version().unwrap().version, hinted.version());
+    assert_eq!(reporter.list_calls.get(), 0);
+    assert_eq!(reporter.json_read_calls.get(), 0);
+    assert_eq!(reporter.parquet_read_calls.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn incremental_snapshot_build_emits_incremental_completion() -> KernelResult<()> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(1))
+        .with_data(1, 1)
+        .build()?;
+    let (engine, reporter, _guard) = measuring_engine(table.store().clone());
+    let base = Snapshot::builder_for(table.table_root())
+        .at_version(0)
+        .build(&engine)?;
+    reporter.reset();
+
+    let snapshot = Snapshot::builder_from(base).build(&engine)?;
+
+    assert_eq!(snapshot.version(), 1);
+    assert_eq!(
+        reporter.snapshot_completion_count(
+            SnapshotCompletionStatus::Success,
+            SnapshotLoadType::Incremental,
+        ),
+        1
+    );
+    Ok(())
+}
 
 // ============================================================================
 // Scenario 1: delta-only (2 commits, no checkpoint, no compaction)
@@ -32,7 +247,7 @@ use super::{
 /// reports exactly the commit file count and triggers one JSON read call covering all
 /// commit files.
 #[test]
-fn delta_only_snapshot_emits_expected_metrics() -> DeltaResult<()> {
+fn delta_only_snapshot_emits_expected_metrics() -> KernelResult<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_data(1, 1)
@@ -41,7 +256,7 @@ fn delta_only_snapshot_emits_expected_metrics() -> DeltaResult<()> {
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let _snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     assert_eq!(reporter.commit_files.get(), 2);
     assert_eq!(reporter.checkpoint_files.get(), 0);
@@ -68,7 +283,7 @@ fn delta_only_snapshot_emits_expected_metrics() -> DeltaResult<()> {
 /// a fresh snapshot sees one checkpoint file, one tail commit, and performs a single
 /// parquet read (checkpoint) plus a single JSON read (tail commit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() -> DeltaResult<()> {
+async fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() -> KernelResult<()> {
     let (table_url, setup_engine, _temp_dir) = setup_table_with_v1_checkpoint().await?;
 
     // commit 2: insert another row after the checkpoint
@@ -84,7 +299,7 @@ async fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() ->
     let (measure_engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let _snap = Snapshot::builder_for(table_url).build(&measure_engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     assert_eq!(reporter.commit_files.get(), 1); // only tail commit (v2)
     assert_eq!(reporter.checkpoint_files.get(), 1);
@@ -113,15 +328,15 @@ async fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() ->
 
 /// When the latest version has a checkpoint and no subsequent commits exist, the snapshot
 /// has zero commit files and the JSON handler is called with an empty file list.
-/// CommitReader always invokes read_json_files even for an empty commit cover.
+/// read_commit_actions always invokes read_json_files even for an empty commit cover.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> DeltaResult<()> {
+async fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> KernelResult<()> {
     let (table_url, _setup_engine, _temp_dir) = setup_table_with_v1_checkpoint().await?;
 
     let (measure_engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let _snap = Snapshot::builder_for(table_url).build(&measure_engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     assert_eq!(reporter.commit_files.get(), 0);
     assert_eq!(reporter.checkpoint_files.get(), 1);
@@ -148,7 +363,7 @@ async fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> DeltaResult<()> 
 // TODO(#2337): re-enable when log compaction is re-enabled
 #[ignore = "log compaction is temporarily disabled (#2337)"]
 #[tokio::test]
-async fn snapshot_with_log_compaction_emits_expected_metrics() -> DeltaResult<()> {
+async fn snapshot_with_log_compaction_emits_expected_metrics() -> KernelResult<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2))
         .with_schema(simple_schema())
@@ -164,14 +379,14 @@ async fn snapshot_with_log_compaction_emits_expected_metrics() -> DeltaResult<()
     let compaction_url = writer.compaction_path().clone();
     let batches: Vec<_> = writer
         .compaction_data(setup_engine.as_ref())?
-        .collect::<DeltaResult<Vec<_>>>()?;
+        .collect::<KernelResult<Vec<_>>>()?;
     let json_bytes = to_json_bytes(batches.into_iter().map(Ok))?;
     let compaction_path = Path::from_url_path(compaction_url.path())
-        .map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
+        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
     store
         .put(&compaction_path, json_bytes.into())
         .await
-        .map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
+        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
 
     // commit 3: tail commit after the compaction
     insert_rows(&table_url, &setup_engine, 3, 1).await?;
@@ -179,7 +394,7 @@ async fn snapshot_with_log_compaction_emits_expected_metrics() -> DeltaResult<()
     let (engine, reporter, _guard) = measuring_engine(store);
     let _snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     // ascending_commit_files contains all 4 individual .json files (0, 1, 2, 3)
     assert_eq!(reporter.commit_files.get(), 4);
@@ -202,17 +417,17 @@ async fn snapshot_with_log_compaction_emits_expected_metrics() -> DeltaResult<()
 /// When a CRC file exists at the target snapshot version, Protocol+Metadata are loaded
 /// directly from it, skipping all JSON log replay. The JSON handler is never called.
 #[tokio::test]
-async fn snapshot_with_crc_at_target_version_skips_json_replay() -> DeltaResult<()> {
+async fn snapshot_with_crc_at_target_version_skips_json_replay() -> KernelResult<()> {
     // The crc-full golden table has commit 0 + a CRC file at version 0.
     let path = std::fs::canonicalize(PathBuf::from("./tests/data/crc-full/"))
-        .map_err(|e| delta_kernel::Error::generic(e.to_string()))?;
-    let table_root =
-        Url::from_directory_path(path).map_err(|_| delta_kernel::Error::generic("invalid path"))?;
+        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
+    let table_root = Url::from_directory_path(path)
+        .map_err(|_| delta_kernel::KernelError::generic("invalid path"))?;
 
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let _snap = Snapshot::builder_for(table_root).build(&engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     assert_eq!(reporter.commit_files.get(), 1);
     assert_eq!(reporter.checkpoint_files.get(), 0);
@@ -231,29 +446,35 @@ async fn snapshot_with_crc_at_target_version_skips_json_replay() -> DeltaResult<
 }
 
 // ============================================================================
-// Scenario 6: CRC at a prior version (CRC exists but is older than latest)
+// Scenario 6: CRC older than the latest version
 // ============================================================================
 // TODO: migrate to TestTableBuilder when CRC LogState variants land (#2284)
 
-/// When a CRC file exists at an older version than the snapshot, the kernel takes the
-/// partial-replay path: it replays only the tail commits (those after the CRC version)
-/// looking for Protocol/Metadata changes, then falls back to the CRC when none are
-/// found. This produces JSON reads for the tail commits AND a storage read for the CRC.
+/// A CRC older than the snapshot version: kernel roots Protocol & Metadata at the CRC and reads
+/// only the commits above it (plus the CRC), never the first commit. Both modes:
+/// - `Disabled` (default): the tail is replayed for P&M, falling back to the CRC's P&M; the stale
+///   CRC is not advanced, so the snapshot stores no CRC.
+/// - `Unlimited`: the same tail is reverse-replayed to advance the CRC to the target version, which
+///   the snapshot stores.
 ///
-/// This is a normal, expected table state -- having a CRC from a previous version is
-/// not an error or degraded condition.
+/// Reading only the tail (not the first commit) is the regression guard: a full-log replay under
+/// `Disabled` would read v0 too.
 ///
-/// `write_checksum` requires stats from a post-commit snapshot (not a freshly built
-/// one), so this test uses `create_table` commit -> `post_commit_snapshot` ->
-/// `write_checksum` to write the CRC at v0.
+/// `write_checksum` needs stats from a post-commit snapshot, so this uses `create_table` ->
+/// `post_commit_snapshot` -> `write_checksum` to write the CRC at v0.
+#[rstest]
+#[case::disabled(IncrementalReplay::Disabled, None)]
+#[case::unlimited(IncrementalReplay::Unlimited, Some(2))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crc_at_prior_version_triggers_tail_replay_then_falls_back_to_crc() -> DeltaResult<()> {
+async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
+    #[case] mode: IncrementalReplay,
+    #[case] expected_crc_version: Option<u64>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
-    // commit 0: create table; write CRC from the post-commit snapshot.
-    // `write_checksum` requires an in-memory CRC computed during the transaction.
-    let create_committed = create_table(&table_path, simple_schema(), "Test/1.0")
+    // commit 0: create table, then write its CRC (write_checksum needs the post-commit CRC).
+    let create_committed = create_table(&table_path, simple_schema(), "Test/1.0", true)
         .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(setup_engine.as_ref())?
         .unwrap_committed();
@@ -282,18 +503,24 @@ async fn crc_at_prior_version_triggers_tail_replay_then_falls_back_to_crc() -> D
             .clone();
     }
 
-    // Measurement: build snapshot at latest (v2); CRC is at v0 (two versions behind)
+    // Measurement: build the snapshot at latest (v2); the CRC is at v0, two versions behind.
     let (measure_engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
-    let _snap = Snapshot::builder_for(table_url).build(&measure_engine)?;
+    let snap = Snapshot::builder_for(table_url)
+        .with_incremental_crc_replay(mode)
+        .build(&measure_engine)?;
+    assert_eq!(
+        snap.crc_at_version().map(|c| c.version),
+        expected_crc_version
+    );
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     assert_eq!(reporter.commit_files.get(), 3); // v0, v1, v2
 
-    // Tail replay: commits v1 and v2 (after the CRC at v0) are replayed via JSON
+    // Only the tail commits v1 and v2 (after the CRC at v0) are read, in one JSON call.
     assert_eq!(reporter.json_read_calls.get(), 1);
     assert_eq!(reporter.json_files_read.get(), 2);
-    // CRC is loaded from storage as a fallback (P+M not found in the tail commits)
+    // The base CRC at v0 is read from storage.
     assert!(reporter.storage_read_calls.get() >= 1);
 
     Ok(())
@@ -309,7 +536,7 @@ async fn crc_at_prior_version_triggers_tail_replay_then_falls_back_to_crc() -> D
 /// are read in a single JSON call and both byte counters are non-zero. The specific counts
 /// here reflect this table's setup: checkpoint at v1, three tail commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> DeltaResult<()> {
+async fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> KernelResult<()> {
     let (table_url, setup_engine, _temp_dir) = setup_table_with_v1_checkpoint().await?;
 
     // commits 2, 3, 4: insert more data after the checkpoint
@@ -331,7 +558,7 @@ async fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> Delta
     let (measure_engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let _snap = Snapshot::builder_for(table_url).build(&measure_engine)?;
 
-    assert_eq!(reporter.snapshot_completions.get(), 1);
+    assert_full_snapshot_completed(&reporter);
     assert_eq!(reporter.log_segment_loads.get(), 1);
     // Checkpoint at v1 -- listing starts from v2; tail is v2, v3, v4
     assert_eq!(reporter.commit_files.get(), 3);
@@ -361,7 +588,7 @@ async fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> Delta
 /// The specific count (`json_read_calls = 1`) reflects this test's table: 2 commits, no
 /// checkpoint, no CRC. Tables with different log structures will produce different counts.
 #[test]
-fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay() -> DeltaResult<()> {
+fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay() -> KernelResult<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(1))
         .with_data(1, 1)
@@ -383,6 +610,151 @@ fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay() -> Delt
         "get_domain_metadata replays the log, incurring one additional JSON read call"
     );
     assert!(reporter.json_files_read.get() > 0);
+
+    Ok(())
+}
+
+// ============================================================================
+// Scenario 9: domain metadata and set-transaction loads
+// ============================================================================
+
+// Creates a table with clustering and rowTracking enabled (two system domain metadatas), plus a
+// user domain metadata and a SetTransaction.
+async fn setup_table_with_dms_and_set_txns(
+    write_crc: bool,
+) -> KernelResult<(Url, tempfile::TempDir)> {
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = delta_kernel::try_parse_uri(&table_path)?;
+    let committer = || Box::new(FileSystemCommitter::new());
+
+    let properties = HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
+    let snap_v0 = create_table(&table_path, simple_schema(), "Test/1.0", true)
+        .with_table_properties(properties)
+        .with_data_layout(DataLayout::clustered(["id"]))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    let snap_v1 = snap_v0
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_domain_metadata("myapp.config".to_string(), "v1".to_string())
+        .with_transaction_id("my-app", 1)
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    if write_crc {
+        snap_v1.write_checksum(engine.as_ref())?;
+    }
+    Ok((table_url, temp_dir))
+}
+
+#[rstest]
+#[case::log_replay(false)]
+#[case::crc_cache(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_transaction_loads_domain_metadata_internally(
+    #[case] with_crc: bool,
+) -> KernelResult<()> {
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let engine = Arc::new(engine);
+    let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+
+    // Isolate the transaction's internal loads from the snapshot build.
+    reporter.reset();
+    insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
+        .await?
+        .unwrap_post_commit_snapshot();
+
+    // Clustering domain (creating the transaction) + row-tracking domain (committing the append).
+    assert_eq!(reporter.domain_metadata_loads.get(), 2);
+    assert_eq!(
+        reporter.domain_metadata_cache_hits.get(),
+        2 * with_crc as u64
+    );
+    assert_eq!(reporter.domain_metadata_domains_returned.get(), 2);
+
+    Ok(())
+}
+
+#[rstest]
+#[case::log_replay(false)]
+#[case::crc_cache(true)]
+#[tokio::test]
+async fn get_app_id_version_load_emits_loaded_metric(#[case] with_crc: bool) -> KernelResult<()> {
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let snap = Snapshot::builder_for(table_url).build(&engine)?;
+
+    // Hit on an app id with a committed transaction.
+    reporter.reset();
+    assert_eq!(snap.get_app_id_version("my-app", &engine)?, Some(1));
+    assert_eq!(reporter.set_transaction_loads.get(), 1);
+    assert_eq!(reporter.set_transaction_cache_hits.get(), with_crc as u64);
+    assert_eq!(reporter.set_transaction_found.get(), 1);
+
+    // Miss on an unknown app id. A Complete CRC answers the miss from cache; without a CRC it
+    // falls back to log replay.
+    reporter.reset();
+    assert_eq!(snap.get_app_id_version("no-such-app", &engine)?, None);
+    assert_eq!(reporter.set_transaction_loads.get(), 1);
+    assert_eq!(reporter.set_transaction_cache_hits.get(), with_crc as u64);
+    assert_eq!(reporter.set_transaction_found.get(), 0);
+
+    Ok(())
+}
+
+#[rstest]
+#[case::log_replay(false)]
+#[case::crc_cache(true)]
+#[tokio::test]
+async fn get_domain_metadata_load_emits_loaded_metric(#[case] with_crc: bool) -> KernelResult<()> {
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let snap = Snapshot::builder_for(table_url).build(&engine)?;
+
+    // Hit on the user domain.
+    reporter.reset();
+    assert!(snap.get_domain_metadata("myapp.config", &engine)?.is_some());
+    assert_eq!(reporter.domain_metadata_loads.get(), 1);
+    assert_eq!(reporter.domain_metadata_cache_hits.get(), with_crc as u64);
+    assert_eq!(reporter.domain_metadata_domains_returned.get(), 1);
+
+    // Miss on a nonexistent domain. A Complete CRC answers the miss from cache; without a CRC it
+    // falls back to log replay.
+    reporter.reset();
+    assert!(snap
+        .get_domain_metadata("does.not.exist", &engine)?
+        .is_none());
+    assert_eq!(reporter.domain_metadata_loads.get(), 1);
+    assert_eq!(reporter.domain_metadata_cache_hits.get(), with_crc as u64);
+    assert_eq!(reporter.domain_metadata_domains_returned.get(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_loads_emit_failure_metric() -> KernelResult<()> {
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(false).await?;
+
+    let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
+    let snap = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+
+    // Remove a commit so the log has a gap and the replay-based load fails.
+    let log_dir = table_url.to_file_path().unwrap().join("_delta_log");
+    std::fs::remove_file(log_dir.join("00000000000000000001.json")).unwrap();
+
+    reporter.reset();
+    assert!(snap.get_domain_metadata("myapp.config", &engine).is_err());
+    assert!(snap.get_app_id_version("my-app", &engine).is_err());
+    assert_eq!(reporter.domain_metadata_loads.get(), 0);
+    assert_eq!(reporter.set_transaction_loads.get(), 0);
+    assert_eq!(reporter.domain_metadata_load_failures.get(), 1);
+    assert_eq!(reporter.set_transaction_load_failures.get(), 1);
 
     Ok(())
 }

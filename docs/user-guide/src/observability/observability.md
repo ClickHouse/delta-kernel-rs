@@ -114,9 +114,9 @@ tracing_subscriber::registry()
 When a snapshot loads, you'll see output like:
 
 ```text
-[kernel-metrics] LogSegmentLoaded(id=a1b2c3d4-..., duration=12.34ms, commits=5, checkpoints=1, compactions=0)
-[kernel-metrics] ProtocolMetadataLoaded(id=a1b2c3d4-..., duration=3.21ms)
-[kernel-metrics] SnapshotCompleted(id=a1b2c3d4-..., version=5, duration=15.55ms)
+[kernel-metrics] LogSegmentLoadSuccess(id=a1b2c3d4-..., duration=12.34ms, commits=5, checkpoints=1, compactions=0, has_latest_crc=true)
+[kernel-metrics] ProtocolMetadataLoadSuccess(id=a1b2c3d4-..., duration=3.21ms)
+[kernel-metrics] SnapshotBuildSuccess(id=a1b2c3d4-..., version=5, duration=15.55ms)
 ```
 
 ## Metric events
@@ -132,29 +132,34 @@ events from the same snapshot load together.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
-| `LogSegmentLoaded` | `operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files` | Time to list and organize log files into a log segment. |
-| `ProtocolMetadataLoaded` | `operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
-| `SnapshotCompleted` | `operation_id`, `version`, `total_duration` | End-to-end snapshot creation, including the table version that was loaded. |
-| `SnapshotFailed` | `operation_id`, `duration` | Snapshot creation failed. Use this to track error rates. |
+| `LogSegmentLoadSuccess` | `operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `has_latest_crc_file` | Time to list and organize log files into a log segment. |
+| `LogSegmentLoadFailure` | `operation_id` | Log segment load failed. |
+| `ProtocolMetadataLoadSuccess` | `operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
+| `ProtocolMetadataLoadFailure` | `operation_id` | Protocol/metadata load failed. |
+| `SnapshotBuildSuccess` | `operation_id`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
+| `SnapshotBuildFailure` | `operation_id` | Snapshot creation failed. Use this to track error rates. |
 
 ### Scan metadata events
 
-`ScanMetadataCompleted` is emitted when a scan metadata iterator is fully
-consumed. It provides detailed statistics about the log replay process:
+`ScanMetadataCompleted` reports completion of a full scan or one phase of a
+parallel scan. It describes the corresponding log replay work:
 
 | Field | Meaning |
 |-------|---------|
 | `operation_id` | Unique ID for this scan, useful for correlation. |
 | `scan_type` | Which scan path produced the event (see below). |
-| `total_duration` | Wall-clock time from scan start to iterator exhaustion. |
-| `num_add_files_seen` | Add actions that entered deduplication. Excludes files already eliminated by data skipping. |
-| `num_active_add_files` | Add files that survived log replay. These are the files your connector reads. |
-| `num_remove_files_seen` | Remove actions encountered in commit files. |
+| `duration` | Wall-clock time from scan start to iterator exhaustion. |
+| `num_add_files_seen` | Add actions in replay input before predicate filtering and deduplication. Includes checkpoint and delta files. |
+| `num_add_files_seen_from_delta_files` | Add actions in delta-file replay input before predicate filtering and deduplication. |
+| `num_selected_add_files` | Add files that survived log replay. These are the files your connector reads. |
+| `selected_add_files_bytes` | Total size in bytes of the selected Add files. |
+| `num_remove_files_seen_from_delta_files` | Remove actions in delta-file replay input before deduplication. |
 | `num_non_file_actions` | Non-file actions (protocol, metadata, etc.) seen during replay. |
 | `num_predicate_filtered` | Files eliminated by predicate evaluation (data skipping and partition pruning). |
-| `peak_hash_set_size` | Peak size of the internal deduplication set. Indicates memory pressure during log replay. |
-| `dedup_visitor_time_ms` | Milliseconds spent in the deduplication visitor. |
-| `predicate_eval_time_ms` | Milliseconds spent evaluating predicates. |
+| `peak_hash_set_size` | Whole-scan high-water mark for the internal deduplication set. This value is retained across sequential and parallel phase events. |
+| `dedup_visitor_time_ns` | Nanoseconds spent in the deduplication visitor. |
+| `action_transform_time_ns` | Total nanoseconds spent transforming log actions into scan rows, including parsing JSON statistics into typed columns and retry attempts. Concurrent transforms contribute separately, so their total can exceed the wall-clock `duration`. |
+| `predicate_eval_time_ns` | Nanoseconds spent evaluating predicates. |
 
 #### The ScanType enum
 
@@ -166,8 +171,11 @@ The `scan_type` field tells you which scan execution path produced the event:
 | `ScanType::SequentialPhase` | The sequential phase of `Scan::parallel_scan_metadata()`. |
 | `ScanType::ParallelPhase` | The parallel phase of `Scan::parallel_scan_metadata()`. |
 
-If you use `parallel_scan_metadata`, you'll receive two `ScanMetadataCompleted`
-events per scan: one for each phase.
+For `parallel_scan_metadata`, `finish()` emits the sequential-phase event. If it
+returns parallel work, call `state.log_metrics()` exactly once after all workers
+complete to emit the parallel-phase event. Action counts and timings are phase-local;
+`peak_hash_set_size` is the whole-scan high-water mark and should not be combined.
+Join the two events by `operation_id` to obtain whole-scan metrics.
 
 ### Storage and file I/O events
 
@@ -183,6 +191,8 @@ storage call may serve multiple higher-level operations.
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
+| `CrcReadSuccess` | `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
+| `CrcReadFailure` | none | A CRC file read or parse failed. The caller falls back to log replay. |
 
 > [!NOTE]
 > If you implement a custom `JsonHandler` or `ParquetHandler`, call
@@ -197,9 +207,13 @@ UUID that uniquely identifies an operation instance. All events from the same
 snapshot load share the same `MetricId`, so you can group them to reconstruct
 a timeline:
 
-1. `LogSegmentLoaded` (how long listing took, how many files)
-2. `ProtocolMetadataLoaded` (how long protocol/metadata parsing took)
-3. `SnapshotCompleted` or `SnapshotFailed` (final outcome and total duration)
+1. `LogSegmentLoadSuccess` or `LogSegmentLoadFailure` (listing the log segment)
+2. `ProtocolMetadataLoadSuccess` or `ProtocolMetadataLoadFailure` (reading protocol and metadata)
+3. `SnapshotBuildSuccess` or `SnapshotBuildFailure` (final outcome and total duration)
+
+Each step emits a success or failure variant carrying the shared `operation_id`. When a
+step fails, the snapshot build fails too, so the terminal `SnapshotBuildFailure` carries
+the same id and you can see which step broke from the buffered group.
 
 You can store the `MetricId` in your monitoring system as a trace ID or
 correlation key. Because everything flows through `tracing`, you can also
@@ -227,39 +241,49 @@ impl CorrelatingReporter {
     fn new() -> Self {
         Self { pending: Mutex::new(HashMap::new()) }
     }
+
+    // Buffer an intermediate step under its operation_id.
+    fn buffer(&self, operation_id: MetricId, event: MetricEvent) {
+        self.pending.lock().unwrap().entry(operation_id).or_default().push(event);
+    }
+
+    // Drain the buffered steps for a finished operation.
+    fn drain(&self, operation_id: MetricId) -> Vec<MetricEvent> {
+        self.pending.lock().unwrap().remove(&operation_id).unwrap_or_default()
+    }
 }
 
 impl MetricsReporter for CorrelatingReporter {
     fn report(&self, event: MetricEvent) {
-        match &event {
-            // 1. Buffer intermediate events, grouped by their shared operation_id.
-            MetricEvent::LogSegmentLoaded { operation_id, .. }
-            | MetricEvent::ProtocolMetadataLoaded { operation_id, .. } => {
-                let mut map = self.pending.lock().unwrap();
-                map.entry(*operation_id).or_default().push(event);
+        match event {
+            // 1. Buffer each intermediate step, success OR failure, under its operation_id.
+            //    `ref e` borrows the id so `event` can still move into the buffer.
+            MetricEvent::LogSegmentLoadSuccess(ref e) => self.buffer(e.operation_id, event),
+            MetricEvent::LogSegmentLoadFailure(ref e) => self.buffer(e.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadSuccess(ref e) => self.buffer(e.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadFailure(ref e) => self.buffer(e.operation_id, event),
+
+            // 2. The terminal event drains the group. The buffered steps reconstruct the
+            //    timeline; on failure, the last step shows where the build broke.
+            MetricEvent::SnapshotBuildSuccess(e) => {
+                let steps = self.drain(e.operation_id);
+                println!(
+                    "Snapshot v{} completed in {:?} ({} sub-events)",
+                    e.version,
+                    e.duration,
+                    steps.len()
+                );
             }
-            // 2. When the terminal event arrives, drain the group and
-            //    compute aggregates (here, a count of sub-events).
-            MetricEvent::SnapshotCompleted {
-                operation_id,
-                version,
-                total_duration,
-            } => {
-                let mut map = self.pending.lock().unwrap();
-                if let Some(events) = map.remove(operation_id) {
-                    println!(
-                        "Snapshot v{version} completed in {total_duration:?} ({} sub-events)",
-                        events.len()
-                    );
-                }
+            MetricEvent::SnapshotBuildFailure(e) => {
+                let steps = self.drain(e.operation_id);
+                println!(
+                    "Snapshot {} failed after {} sub-events; last step: {:?}",
+                    e.operation_id,
+                    steps.len(),
+                    steps.last()
+                );
             }
-            // On failure, discard the buffered group for this operation.
-            MetricEvent::SnapshotFailed { operation_id, .. } => {
-                let mut map = self.pending.lock().unwrap();
-                map.remove(operation_id);
-                println!("Snapshot failed for operation {operation_id}");
-            }
-            // Storage and scan events don't participate in snapshot correlation.
+            // Storage, scan, and post-build loads don't participate in snapshot correlation.
             _ => {}
         }
     }

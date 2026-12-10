@@ -4,26 +4,22 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use crate::actions::{Add, Remove, ADD_NAME, REMOVE_NAME};
+use url::Url;
+
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor};
 use crate::expressions::{column_name, ColumnName};
-use crate::log_replay::deduplicator::Deduplicator;
+use crate::log_replay::deduplicator::{Deduplicator, FileActionInfo};
 use crate::log_replay::{FileActionDeduplicator, FileActionKey};
-use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, ToSchema};
+use crate::scan::data_skipping::DataSkippingFilter;
+use crate::scan::{PhysicalPredicate, COMMIT_READ_SCHEMA};
+use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::snapshot::SnapshotRef;
 use crate::table_features::Operation;
 use crate::utils::require;
 use crate::{
-    DeltaResult, Engine, EngineData, Error, FileDataReadResultIterator, FileMeta, Version,
+    Engine, EngineData, FileDataReadResultIterator, FileMeta, KernelError, KernelResult,
+    PredicateRef, Version,
 };
-
-/// Schema projected from each commit JSON: `add` and `remove` only.
-static INCREMENTAL_READ_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-    Arc::new(StructType::new_unchecked([
-        StructField::nullable(ADD_NAME, Add::to_schema()),
-        StructField::nullable(REMOVE_NAME, Remove::to_schema()),
-    ]))
-});
 
 /// Builder for an incremental scan over `(base_version, target_version]`. Construct via
 /// [`crate::Snapshot::incremental_scan_builder`] and drive with
@@ -32,6 +28,7 @@ static INCREMENTAL_READ_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 pub struct IncrementalScanBuilder {
     target_snapshot: SnapshotRef,
     base_version: Version,
+    predicate: Option<PredicateRef>,
 }
 
 impl IncrementalScanBuilder {
@@ -40,7 +37,27 @@ impl IncrementalScanBuilder {
         Self {
             target_snapshot: target_snapshot.into(),
             base_version,
+            predicate: None,
         }
+    }
+
+    /// Restrict the streamed live `Add` actions to those whose file stats do not provably
+    /// exclude `predicate`. `None` (the default) preserves the current behavior: every live
+    /// Add is streamed.
+    ///
+    /// Removes are unaffected: they are never pruned and must all be reported so consumers can
+    /// drop stale cached entries. Skipping is best-effort and conservative: a file is dropped
+    /// only when its stats prove no row can match, and files without stats are always kept.
+    ///
+    /// Skipping reuses the same stats-based filter the read path uses: data-column predicates
+    /// prune against file stats parsed from `add.stats`, and partition-column predicates prune
+    /// against the file's partition values. The surviving Add set matches what a full scan at the
+    /// target version with the same predicate would keep among these added files. Skipping never
+    /// drops a file a cold scan would keep, so consumers must re-apply the predicate at read time
+    /// regardless.
+    pub fn with_predicate(mut self, predicate: impl Into<Option<PredicateRef>>) -> Self {
+        self.predicate = predicate.into();
+        self
     }
 
     /// Build the incremental scan stream, or `None` if the target snapshot's commit list
@@ -63,9 +80,11 @@ impl IncrementalScanBuilder {
     ///
     /// # Errors
     /// - `Err` if `base_version >= target_snapshot.version()` (caller error).
+    /// - [`KernelError::MissingColumn`] if a [`with_predicate`](Self::with_predicate) predicate
+    ///   references a column absent from the table schema.
     /// - `Err` if the target snapshot's protocol contains an unsupported reader feature.
     /// - `Err` if the engine fails to open the commit stream.
-    pub fn build(self, engine: &dyn Engine) -> DeltaResult<Option<IncrementalScanStream>> {
+    pub fn build(self, engine: &dyn Engine) -> KernelResult<Option<IncrementalScanStream>> {
         // TODO(#2493): the version validation, the snapshot-commit-list extraction and
         // clipping below, and the "snapshot covers the range" check should all be replaced
         // by a single `CommitRangeBuilder::from_snapshot(...).build(engine)` call once
@@ -73,15 +92,19 @@ impl IncrementalScanBuilder {
         let target_version = self.target_snapshot.version();
         require!(
             self.base_version < target_version,
-            Error::generic(format!(
+            KernelError::generic(format!(
                 "IncrementalScanBuilder: base_version ({}) must be less than target_version ({})",
                 self.base_version, target_version
             ))
         );
+        // Resolve the predicate into an Add-side skipping strategy up front so `build` can
+        // fail fast on a malformed predicate (e.g. references to unknown columns), rather
+        // than surfacing the error lazily from the stream.
+        let add_skipping = self.resolve_add_skipping(engine)?;
         // `base_version < target_version` above guarantees `base_version < u64::MAX`, but use
         // `checked_add` to make the dependency explicit and panic-free.
         let start_version = self.base_version.checked_add(1).ok_or_else(|| {
-            Error::generic("IncrementalScanBuilder: base_version + 1 overflowed u64")
+            KernelError::generic("IncrementalScanBuilder: base_version + 1 overflowed u64")
         })?;
 
         // TODO(#2552): surface in-range protocol/metadata changes to the consumer.
@@ -103,8 +126,8 @@ impl IncrementalScanBuilder {
         let snapshot_first_version = snapshot_commits.first().map(|c| c.version);
 
         // TODO(#2493): this "snapshot covers range" check becomes a typed error from
-        // `CommitRange::build` (e.g. `Error::CommitsUnavailable { missing: Range<Version> }`),
-        // pattern-matched here to return `None`.
+        // `CommitRange::build` (e.g. `KernelError::CommitsUnavailable { missing: Range<Version>
+        // }`), pattern-matched here to return `None`.
         if snapshot_first_version.is_none_or(|v| v > start_version) {
             return Ok(None);
         }
@@ -124,7 +147,7 @@ impl IncrementalScanBuilder {
 
         let actions = engine.json_handler().read_json_files(
             &commit_locations,
-            INCREMENTAL_READ_SCHEMA.clone(),
+            COMMIT_READ_SCHEMA.clone(),
             None,
         )?;
 
@@ -132,12 +155,63 @@ impl IncrementalScanBuilder {
             base_version: self.base_version,
             target_version,
             actions,
+            add_skipping,
             seen_file_keys: HashSet::new(),
             live_adds: HashSet::new(),
             removes: HashSet::new(),
             errored: false,
+            dv_normalization_root: self
+                .target_snapshot
+                .table_configuration()
+                .dv_normalization_root(),
         }))
     }
+
+    /// Lowers `self.predicate` into the per-batch skipping strategy applied to live Adds.
+    ///
+    /// Returns [`AddSkipping::KeepAll`] when there is no predicate, when the predicate is
+    /// useless for data skipping ([`PhysicalPredicate::None`]), or when the filter cannot be
+    /// constructed. [`AddSkipping::SkipAll`] when the predicate statically excludes every file
+    /// ([`PhysicalPredicate::StaticSkipAll`]); the stream still reports Removes but yields no
+    /// live Adds. [`AddSkipping::Filter`] carries the reusable [`DataSkippingFilter`].
+    fn resolve_add_skipping(&self, engine: &dyn Engine) -> KernelResult<AddSkipping> {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return Ok(AddSkipping::KeepAll);
+        };
+
+        let table_configuration = self.target_snapshot.table_configuration();
+        let logical_schema = table_configuration.logical_schema();
+        let column_mapping_mode = table_configuration.column_mapping_mode();
+        match PhysicalPredicate::try_new(predicate, &logical_schema, column_mapping_mode)? {
+            PhysicalPredicate::StaticSkipAll => Ok(AddSkipping::SkipAll),
+            PhysicalPredicate::None => Ok(AddSkipping::KeepAll),
+            PhysicalPredicate::Some(physical_predicate, _referenced_schema) => {
+                // Reuse the same raw-action-batch filter the change-data-feed path builds:
+                // parse stats from `add.stats` JSON and partition values from
+                // `add.partitionValues`, then skip against the shared `DataSkippingFilter`.
+                // `None` (predicate ineligible for skipping) degrades to keep-all.
+                let filter = DataSkippingFilter::for_raw_action_batch(
+                    engine,
+                    physical_predicate,
+                    table_configuration,
+                    COMMIT_READ_SCHEMA.clone(),
+                );
+                Ok(filter.map_or(AddSkipping::KeepAll, |f| AddSkipping::Filter(Arc::new(f))))
+            }
+        }
+    }
+}
+
+/// How the streamed live `Add` actions are pruned against the builder's predicate.
+enum AddSkipping {
+    /// No predicate, or a predicate useless for data skipping: every live Add is streamed.
+    KeepAll,
+    /// The predicate statically excludes every file: no live Add is streamed (Removes are
+    /// still reported).
+    SkipAll,
+    /// Prune each Add batch through the stats-based filter, keeping only Adds the predicate
+    /// cannot provably exclude.
+    Filter(Arc<DataSkippingFilter>),
 }
 
 /// Streaming output of an incremental scan over `(base_version, target_version]`.
@@ -160,14 +234,17 @@ pub struct IncrementalScanStream {
     base_version: Version,
     target_version: Version,
     actions: FileDataReadResultIterator,
+    add_skipping: AddSkipping,
     seen_file_keys: HashSet<FileActionKey>,
     live_adds: HashSet<FileActionKey>,
     removes: HashSet<FileActionKey>,
     errored: bool,
+    /// Table root for normalizing paths. `Some` iff adaptiveMetadata is enabled.
+    dv_normalization_root: Option<Url>,
 }
 
 impl Iterator for IncrementalScanStream {
-    type Item = DeltaResult<FilteredEngineData>;
+    type Item = KernelResult<FilteredEngineData>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.errored {
@@ -181,9 +258,11 @@ impl Iterator for IncrementalScanStream {
                 }
                 Ok(batch) => match process_batch(
                     batch,
+                    &self.add_skipping,
                     &mut self.seen_file_keys,
                     &mut self.live_adds,
                     &mut self.removes,
+                    self.dv_normalization_root.clone(),
                 ) {
                     Ok(Some(filtered)) => return Some(Ok(filtered)),
                     Ok(None) => continue,
@@ -203,20 +282,20 @@ impl IncrementalScanStream {
     /// data structure they prefer.
     ///
     /// # Errors
-    /// - [`Error::IOError`], [`Error::ObjectStore`], or [`Error::Reqwest`] on transient I/O while
-    ///   reading commit JSONs. Retryable by rebuilding the stream.
-    /// - [`Error::FileNotFound`] if a commit was vacuumed between [`IncrementalScanBuilder::build`]
-    ///   and stream consumption. Rebuilding will likely return `Ok(None)` (commits unavailable);
-    ///   fall back to [`crate::Snapshot::scan_builder`].
-    /// - [`Error::MalformedJson`] or [`Error::Arrow`] (default-engine) on commit JSON corruption.
-    ///   Not retryable.
-    /// - [`Error::Generic`] on malformed `deletionVector` fields in a commit row, or on "cannot
-    ///   finish a stream that previously errored" when a terminal method is called after a prior
-    ///   `next()` returned `Err`. Rebuild to retry the latter; the former indicates table
+    /// - [`KernelError::IOError`], [`KernelError::ObjectStore`], or [`KernelError::Reqwest`] on
+    ///   transient I/O while reading commit JSONs. Retryable by rebuilding the stream.
+    /// - [`KernelError::FileNotFound`] if a commit was vacuumed between
+    ///   [`IncrementalScanBuilder::build`] and stream consumption. Rebuilding will likely return
+    ///   `Ok(None)` (commits unavailable); fall back to [`crate::Snapshot::scan_builder`].
+    /// - [`KernelError::MalformedJson`] or [`KernelError::Arrow`] (default-engine) on commit JSON
+    ///   corruption. Not retryable.
+    /// - [`KernelError::Generic`] on malformed `deletionVector` fields in a commit row, or on
+    ///   "cannot finish a stream that previously errored" when a terminal method is called after a
+    ///   prior `next()` returned `Err`. Rebuild to retry the latter; the former indicates table
     ///   corruption.
-    pub fn into_summary(mut self) -> DeltaResult<IncrementalScanSummary> {
+    pub fn into_summary(mut self) -> KernelResult<IncrementalScanSummary> {
         if self.errored {
-            return Err(Error::generic(
+            return Err(KernelError::generic(
                 "IncrementalScanStream: cannot finish a stream that previously errored",
             ));
         }
@@ -247,7 +326,7 @@ impl IncrementalScanStream {
     ///
     /// [`into_summary`]: Self::into_summary
     /// [`ActionsBatch`]: crate::log_replay::ActionsBatch
-    pub fn into_listing(mut self) -> DeltaResult<IncrementalListing> {
+    pub fn into_listing(mut self) -> KernelResult<IncrementalListing> {
         let mut add_files: Vec<FilteredEngineData> = Vec::new();
         for item in self.by_ref() {
             add_files.push(item?);
@@ -279,7 +358,7 @@ impl IncrementalScanStream {
     pub fn into_summary_against_base_iter<'a>(
         self,
         base_keys: impl IntoIterator<Item = &'a FileActionKey>,
-    ) -> DeltaResult<IncrementalScanSummaryAgainstBase> {
+    ) -> KernelResult<IncrementalScanSummaryAgainstBase> {
         let summary = self.into_summary()?;
         let duplicate_adds: HashSet<FileActionKey> = base_keys
             .into_iter()
@@ -312,7 +391,7 @@ impl IncrementalScanStream {
     pub fn into_summary_against_base_closure(
         self,
         base_contains: impl Fn(&FileActionKey) -> bool,
-    ) -> DeltaResult<IncrementalScanSummaryAgainstBase> {
+    ) -> KernelResult<IncrementalScanSummaryAgainstBase> {
         let summary = self.into_summary()?;
         let duplicate_adds: HashSet<FileActionKey> = summary
             .live_adds
@@ -345,7 +424,7 @@ impl IncrementalScanStream {
     pub fn into_listing_against_base_iter<'a>(
         mut self,
         base_keys: impl IntoIterator<Item = &'a FileActionKey>,
-    ) -> DeltaResult<IncrementalListingAgainstBase> {
+    ) -> KernelResult<IncrementalListingAgainstBase> {
         let mut add_files: Vec<FilteredEngineData> = Vec::new();
         for item in self.by_ref() {
             add_files.push(item?);
@@ -366,7 +445,7 @@ impl IncrementalScanStream {
     pub fn into_listing_against_base_closure(
         mut self,
         base_contains: impl Fn(&FileActionKey) -> bool,
-    ) -> DeltaResult<IncrementalListingAgainstBase> {
+    ) -> KernelResult<IncrementalListingAgainstBase> {
         let mut add_files: Vec<FilteredEngineData> = Vec::new();
         for item in self.by_ref() {
             add_files.push(item?);
@@ -395,6 +474,12 @@ impl std::fmt::Debug for IncrementalScanStream {
 /// on the full key rather than just the path: the same path with different DV ids (e.g. an
 /// `add(P, dv=new) + remove(P, dv=old)` DV-replacement pair) refers to distinct logical
 /// files, and collapsing to path alone loses that distinction.
+///
+/// To compare against keys built from a [`DeletionVectorDescriptor`], derive the DV id with
+/// [`DeletionVectorDescriptor::unique_id_for`] using the scan's target snapshot.
+///
+/// [`DeletionVectorDescriptor`]: crate::actions::deletion_vector::DeletionVectorDescriptor
+/// [`DeletionVectorDescriptor::unique_id_for`]: crate::actions::deletion_vector::DeletionVectorDescriptor::unique_id_for
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct IncrementalScanSummary {
@@ -476,35 +561,59 @@ impl std::fmt::Debug for IncrementalListingAgainstBase {
 }
 
 /// Visit one commit-batch, updating dedup state and accumulators. Returns the filtered Add
-/// rows for this batch, or `None` if no Adds survived dedup in this batch.
+/// rows for this batch, or `None` if no Adds survived dedup (and skipping) in this batch.
+///
+/// When `add_skipping` carries a [`DataSkippingFilter`], a per-row stats mask is computed
+/// once for the batch and AND-ed into the live-Add selection: an Add whose stats prove it
+/// cannot match the predicate is dropped from both the emitted selection vector and the
+/// `live_adds` set, keeping the streamed batches and the summary consistent. A skipped Add
+/// still advances dedup state (its `(path, dv_unique_id)` key is recorded as seen) so an
+/// older duplicate of the same file cannot leak through, matching newest-wins semantics.
+/// Removes are never skipped.
 fn process_batch(
     batch: Box<dyn EngineData>,
+    add_skipping: &AddSkipping,
     seen_file_keys: &mut HashSet<FileActionKey>,
     live_adds: &mut HashSet<FileActionKey>,
     removes: &mut HashSet<FileActionKey>,
-) -> DeltaResult<Option<FilteredEngineData>> {
+    dv_normalization_root: Option<Url>,
+) -> KernelResult<Option<FilteredEngineData>> {
     let row_count = batch.len();
     let mut adds_sel = vec![false; row_count];
+
+    // Per-row "keep this Add" mask derived from the predicate. `true` (the default) keeps the
+    // Add; `false` drops it. `SkipAll` drops every Add; `KeepAll` keeps every Add; `Filter`
+    // consults the stats-based skipper (which conservatively keeps rows it cannot disprove,
+    // including Removes and stats-less files).
+    let keep_add: Vec<bool> = match add_skipping {
+        AddSkipping::KeepAll => vec![true; row_count],
+        AddSkipping::SkipAll => vec![false; row_count],
+        AddSkipping::Filter(filter) => filter.apply(batch.as_ref())?,
+    };
 
     let deduplicator = FileActionDeduplicator::new(
         seen_file_keys,
         true, // commit batches always update the seen set
         ADD_PATH_INDEX,
+        ADD_SIZE_INDEX,
         REMOVE_PATH_INDEX,
         ADD_DV_START_INDEX,
         REMOVE_DV_START_INDEX,
+        dv_normalization_root,
     );
     let mut visitor = IncrementalDedupVisitor {
         deduplicator,
+        keep_add: &keep_add,
         adds_sel: &mut adds_sel,
         live_adds,
         removes,
     };
     visitor.visit_rows_of(batch.as_ref())?;
 
-    // No Adds in the batch survived dedup, e.g. a Removes-only commit or a commit whose
-    // Adds were all cancelled by later commits in the range. Skip yielding an empty
-    // batch; dedup state has still been advanced by the visit above.
+    // No Adds in the batch survived dedup and skipping, e.g. a Removes-only commit, a commit
+    // whose Adds were all cancelled by later commits in the range, or one whose Adds were all
+    // pruned by the predicate. Skip yielding an empty batch; dedup state has still been
+    // advanced by the visit above.
     if !adds_sel.iter().any(|s| *s) {
         return Ok(None);
     }
@@ -513,10 +622,11 @@ fn process_batch(
 
 // Indices of the leaf columns visited per row; must match `selected_column_names_and_types`.
 const ADD_PATH_INDEX: usize = 0;
-const ADD_DV_START_INDEX: usize = 1; // .storageType, .pathOrInlineDv, .offset
-const REMOVE_PATH_INDEX: usize = 4;
-const REMOVE_DV_START_INDEX: usize = 5; // .storageType, .pathOrInlineDv, .offset
-const NUM_GETTERS: usize = 8; // 4 add + 4 remove columns
+const ADD_SIZE_INDEX: usize = 1;
+const ADD_DV_START_INDEX: usize = 2; // .storageType, .pathOrInlineDv, .offset
+const REMOVE_PATH_INDEX: usize = 5;
+const REMOVE_DV_START_INDEX: usize = 6; // .storageType, .pathOrInlineDv, .offset
+const NUM_GETTERS: usize = 9; // 5 add + 4 remove columns
 
 // We share `FileActionDeduplicator` with the scan path but not `AddRemoveDedupVisitor`:
 // that visitor is wired to scan-only state (`StateInfo`, `ScanMetrics`, per-row transform
@@ -527,6 +637,9 @@ const NUM_GETTERS: usize = 8; // 4 add + 4 remove columns
 // slimmer visitor is the right shape here.
 struct IncrementalDedupVisitor<'a, 'seen> {
     deduplicator: FileActionDeduplicator<'seen>,
+    /// Per-row predicate mask (`true` = keep the Add). Same length as the batch; indexed by
+    /// the visitor's row index. Removes ignore this mask.
+    keep_add: &'a [bool],
     adds_sel: &'a mut [bool],
     live_adds: &'a mut HashSet<FileActionKey>,
     removes: &'a mut HashSet<FileActionKey>,
@@ -541,8 +654,10 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
             const STRING: DataType = DataType::STRING;
             const INTEGER: DataType = DataType::INTEGER;
+            const LONG: DataType = DataType::LONG;
             let columns = vec![
                 (STRING, column_name!("add.path")),
+                (LONG, column_name!("add.size")),
                 (STRING, column_name!("add.deletionVector.storageType")),
                 (STRING, column_name!("add.deletionVector.pathOrInlineDv")),
                 (INTEGER, column_name!("add.deletionVector.offset")),
@@ -558,17 +673,18 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
         (names, types)
     }
 
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> DeltaResult<()> {
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         require!(
             getters.len() == NUM_GETTERS,
-            Error::InternalError(format!(
+            KernelError::InternalError(format!(
                 "IncrementalDedupVisitor expected {NUM_GETTERS} getters, got {}",
                 getters.len()
             ))
         );
 
         for i in 0..row_count {
-            let Some((key, is_add)) = self.deduplicator.extract_file_action(i, getters, false)?
+            let Some(FileActionInfo { key, is_add, .. }) =
+                self.deduplicator.extract_file_action(i, getters, false)?
             else {
                 continue;
             };
@@ -581,8 +697,13 @@ impl RowVisitor for IncrementalDedupVisitor<'_, '_> {
             }
 
             if is_add {
-                self.adds_sel[i] = true;
-                self.live_adds.insert(key);
+                // Record `seen` above regardless of the predicate so an older duplicate of a
+                // pruned file stays suppressed (newest-wins). Only inclusion in the output
+                // and `live_adds` is gated by the stats mask.
+                if self.keep_add[i] {
+                    self.adds_sel[i] = true;
+                    self.live_adds.insert(key);
+                }
             } else {
                 self.removes.insert(key);
             }

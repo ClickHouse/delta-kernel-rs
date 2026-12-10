@@ -6,25 +6,29 @@ use std::time::Instant;
 use tracing::{debug, error};
 
 use crate::actions::visitors::SelectionVectorVisitor;
-use crate::error::DeltaResult;
+use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use crate::expressions::{
-    column_expr, column_name, joined_column_expr, BinaryPredicateOp, ColumnName,
-    Expression as Expr, ExpressionRef, JunctionPredicateOp, OpaquePredicateOpRef,
+    col, column_name, column_pred, lit, BinaryPredicateOp, ColumnName, Expression as Expr,
+    ExpressionRef, JunctionPredicateOp, MapToStructOptions, OpaquePredicateOpRef,
     Predicate as Pred, PredicateRef, Scalar,
 };
 use crate::kernel_predicates::{
     DataSkippingPredicateEvaluator, KernelPredicateEvaluator, KernelPredicateEvaluatorDefaults,
 };
+use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
+use crate::scan::log_replay::PARTITION_VALUES_PARSED_NAME;
 use crate::scan::metrics::ScanMetrics;
-use crate::schema::{DataType, SchemaRef, StructField, StructType};
+use crate::schema::{lazy_schema_ref, schema_ref, DataType, PrimitiveType, SchemaRef};
+use crate::table_configuration::TableConfiguration;
 use crate::utils::require;
-use crate::{Engine, EngineData, Error, ExpressionEvaluator, PredicateEvaluator, RowVisitor as _};
+use crate::{
+    Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult, PredicateEvaluator,
+    RowVisitor as _,
+};
 
 pub(crate) mod stats_schema;
 #[cfg(test)]
 mod tests;
-
-use delta_kernel_derive::internal_api;
 
 /// Rewrites a predicate to a predicate that can be used to skip files based on their stats.
 /// Returns `None` if the predicate is not eligible for data skipping.
@@ -44,34 +48,54 @@ use delta_kernel_derive::internal_api;
 ///   predicate is dropped.
 #[cfg(test)]
 pub(crate) fn as_data_skipping_predicate(pred: &Pred) -> Option<Pred> {
-    DataSkippingPredicateCreator::new(&Default::default()).eval(pred)
+    let stats_columns = all_referenced_columns(pred);
+    DataSkippingPredicateCreator::new(&Default::default(), &stats_columns).eval(pred)
+}
+
+/// Permissive stats-columns set for tests that exercise rewrite mechanics, not the gate.
+#[cfg(test)]
+pub(crate) fn all_referenced_columns(pred: &Pred) -> HashSet<ColumnName> {
+    pred.references().into_iter().cloned().collect()
 }
 
 #[cfg(test)]
 pub(crate) fn as_data_skipping_predicate_with_partitions(
     pred: &Pred,
-    partition_columns: &HashSet<String>,
+    partition_columns: &HashSet<ColumnName>,
 ) -> Option<Pred> {
-    DataSkippingPredicateCreator::new(partition_columns).eval(pred)
+    let stats_columns = all_referenced_columns(pred);
+    DataSkippingPredicateCreator::new(partition_columns, &stats_columns).eval(pred)
 }
 
-/// Like `as_data_skipping_predicate`, but invokes [`KernelPredicateEvaluator::eval_sql_where`]
-/// instead of [`KernelPredicateEvaluator::eval`].
+/// Like [`as_data_skipping_predicate_with_partitions`] but invokes
+/// [`KernelPredicateEvaluator::eval_sql_where`] instead of [`KernelPredicateEvaluator::eval`].
+#[cfg(test)]
 fn as_sql_data_skipping_predicate(
     pred: &Pred,
-    partition_columns: &HashSet<String>,
+    partition_columns: &HashSet<ColumnName>,
 ) -> Option<Pred> {
-    DataSkippingPredicateCreator::new(partition_columns).eval_sql_where(pred)
+    let stats_columns = all_referenced_columns(pred);
+    as_sql_data_skipping_predicate_with_stats_columns(pred, partition_columns, &stats_columns)
 }
 
-#[internal_api]
+/// Like [`as_sql_data_skipping_predicate`] but only rewrites references to columns in
+/// `stats_columns`; other columns return `None` from the `get_*_stat` methods and
+/// junction-fold into NULL literals.
+pub(crate) fn as_sql_data_skipping_predicate_with_stats_columns(
+    pred: &Pred,
+    partition_columns: &HashSet<ColumnName>,
+    stats_columns: &HashSet<ColumnName>,
+) -> Option<Pred> {
+    DataSkippingPredicateCreator::new(partition_columns, stats_columns).eval_sql_where(pred)
+}
+
 pub(crate) struct DataSkippingFilter {
     /// Evaluator that extracts file-level statistics from the input batch. The caller provides
     /// the expression at construction time, which determines where stats come from:
-    /// - Scan path: `column_expr!("stats_parsed")` reads the already-parsed struct from a
-    ///   transformed batch (where `add.*` fields are flattened to top-level columns).
-    /// - Table changes path: `Expression::parse_json(column_expr!("add.stats"), schema)` parses
-    ///   JSON from a raw action batch (where stats are nested under `add.stats`).
+    /// - Scan path: `col!("stats_parsed")` reads the already-parsed struct from a transformed
+    ///   batch (where `add.*` fields are flattened to top-level columns).
+    /// - Table changes path: `Expression::parse_json(col!("add.stats"), schema)` parses JSON from
+    ///   a raw action batch (where stats are nested under `add.stats`).
     stats_evaluator: Arc<dyn ExpressionEvaluator>,
     skipping_evaluator: Arc<dyn PredicateEvaluator>,
     filter_evaluator: Arc<dyn PredicateEvaluator>,
@@ -92,15 +116,23 @@ impl DataSkippingFilter {
     /// - `stats_schema`: The data stats schema (numRecords, nullCount, minValues, maxValues). Pass
     ///   `None` if no data stats are available.
     /// - `stats_expr`: Expression to extract data stats from the batch, producing output matching
-    ///   `stats_schema`. For example, `column_expr!("stats_parsed")` for pre-parsed stats, or
-    ///   `Expression::parse_json(column_expr!("add.stats"), stats_schema)` for JSON parsing.
+    ///   `stats_schema`. For example, `col!("stats_parsed")` for pre-parsed stats, or
+    ///   `Expression::parse_json(col!("add.stats"), stats_schema)` for JSON parsing.
     /// - `partition_schema`: Schema of typed partition columns referenced by the predicate
     ///   (physical names). Pass `None` if no partition columns are referenced.
     /// - `partition_expr`: Expression to extract partition values from the batch, producing output
     ///   matching `partition_schema`. Typically a `MapToStruct` expression that converts the
     ///   `partitionValues` string map into a typed struct. Only used when `partition_schema` is
     ///   `Some`.
+    /// - `is_add_expr`: Boolean expression that is true for Add rows and false for Remove and other
+    ///   non-file rows (e.g. `path IS NOT NULL` against a transformed batch, or `add.path IS NOT
+    ///   NULL` against a raw action batch). Used to guard partition predicates and opaque-predicate
+    ///   rewrites so non-Add rows are never filtered out.
     /// - `input_schema`: Schema of the batch that will be passed to [`apply()`](Self::apply)
+    /// - `stats_columns`: Physical leaf paths whose stats are in `stats_schema`. References to
+    ///   other data columns fold to NULL (keeping the file). Must line up with `stats_schema` --
+    ///   otherwise the rewritten predicate references columns the unified schema doesn't have and
+    ///   evaluator construction fails.
     /// - `metrics`: Optional metrics to record data skipping statistics.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -110,17 +142,16 @@ impl DataSkippingFilter {
         stats_expr: ExpressionRef,
         partition_schema: Option<&SchemaRef>,
         partition_expr: ExpressionRef,
+        is_add_expr: ExpressionRef,
         input_schema: SchemaRef,
+        stats_columns: &HashSet<ColumnName>,
         metrics: Option<Arc<ScanMetrics>>,
     ) -> Option<Self> {
         static FILTER_PRED: LazyLock<PredicateRef> =
-            LazyLock::new(|| Arc::new(column_expr!("output").distinct(Expr::literal(false))));
-        static FILTER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-            Arc::new(StructType::new_unchecked([StructField::nullable(
-                "output",
-                DataType::BOOLEAN,
-            )]))
-        });
+            LazyLock::new(|| Arc::new(col!("output").distinct(lit(false))));
+        static FILTER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+            nullable "output": BOOLEAN,
+        };
 
         let predicate = predicate?;
         debug!("Creating a data skipping filter for {:#?}", predicate);
@@ -133,6 +164,7 @@ impl DataSkippingFilter {
                 stats_expr,
                 partition_schema,
                 partition_expr,
+                is_add_expr,
             )?;
 
         let stats_evaluator = engine
@@ -162,9 +194,10 @@ impl DataSkippingFilter {
             .evaluation_handler()
             .new_predicate_evaluator(
                 unified_schema.clone(),
-                Arc::new(as_sql_data_skipping_predicate(
+                Arc::new(as_sql_data_skipping_predicate_with_stats_columns(
                     &predicate,
                     &partition_columns,
+                    stats_columns,
                 )?),
             )
             .inspect_err(|e| error!("Failed to create skipping evaluator: {e}"))
@@ -186,6 +219,79 @@ impl DataSkippingFilter {
         })
     }
 
+    /// Builds a filter over raw `{ add, remove, ... }` action batches, parsing file stats from
+    /// the JSON `add.stats` string. This is the shape used by log-replay paths that skip
+    /// *before* transforming actions (the change-data-feed path and the incremental scan),
+    /// unlike the scan path which reads pre-parsed `stats_parsed` from transformed batches.
+    ///
+    /// The stats schema is derived from the predicate's column references via
+    /// [`TableConfiguration::stats_schema_builder`], matching the write side exactly.
+    /// References outside the table's stats columns fold to NULL (keeping the file). Partition
+    /// values are parsed from the raw `add.partitionValues` string map with
+    /// [`Expression::map_to_struct`], so predicates over partition columns prune too.
+    ///
+    /// Returns `None` (equivalent to keep-all) when the predicate is ineligible for data skipping
+    /// (references no stats columns, or fails evaluator construction).
+    ///
+    /// Pruning applies only to Add rows: Remove and cdc rows (null `add.path`) are never pruned,
+    /// guarded by the `add.path IS NOT NULL` `is_add` expression wired in below. Callers on the
+    /// change-data-feed path rely on this so tombstones survive a non-matching predicate.
+    ///
+    /// # Parameters
+    /// - `engine`: Engine for creating evaluators.
+    /// - `physical_predicate`: The predicate, already lowered to physical column names.
+    /// - `table_configuration`: Source of the stats schema, partition schema, and stats-column
+    ///   gate.
+    /// - `input_schema`: Schema of the raw action batches passed to [`apply()`](Self::apply).
+    pub(crate) fn for_raw_action_batch(
+        engine: &dyn Engine,
+        physical_predicate: PredicateRef,
+        table_configuration: &TableConfiguration,
+        input_schema: SchemaRef,
+    ) -> Option<Self> {
+        // Predicate refs become the `requested_physical_columns` filter; refs outside
+        // `physical_stats_columns` fold to NULL via the gate below. Clustering columns are
+        // deliberately not required here (see the scan path and #2588): loading clustering
+        // domain metadata would require a separate scan of the log, which this filter avoids.
+        let predicate_refs: Vec<ColumnName> = physical_predicate
+            .references()
+            .into_iter()
+            .cloned()
+            .collect();
+        let physical_stats_columns = table_configuration.physical_stats_columns_set(None);
+        let physical_stats_read_schema = table_configuration
+            .stats_schema_builder()
+            .with_requested_physical_columns(Some(&predicate_refs))
+            .build()
+            .ok()?;
+        let partition_schema = table_configuration.predicate_partition_schema(&predicate_refs);
+
+        // Parse JSON stats from the raw action batch's `add.stats` column, parse partition values
+        // from the raw `add.partitionValues` string map, and identify Add rows by
+        // `add.path IS NOT NULL` (raw batches keep the nested layout).
+        let stats_expr = Arc::new(Expr::parse_json(
+            col!("add.stats"),
+            physical_stats_read_schema.clone(),
+        ));
+        let partition_expr = Arc::new(Expr::map_to_struct(
+            col!("add.partitionValues"),
+            MapToStructOptions::default(),
+        ));
+        let is_add_expr = Arc::new(Pred::is_not_null(col!("add.path")).into());
+        Self::new(
+            engine,
+            Some(physical_predicate),
+            Some(&physical_stats_read_schema),
+            stats_expr,
+            partition_schema.as_ref(),
+            partition_expr,
+            is_add_expr,
+            input_schema,
+            &physical_stats_columns,
+            None,
+        )
+    }
+
     /// Builds the unified schema and extraction expression from separate data stats and partition
     /// value inputs. Returns `None` if neither stats nor partition values are available.
     ///
@@ -198,54 +304,59 @@ impl DataSkippingFilter {
     /// `DataSkippingPredicateCreator`. Partition values are similarly wrapped under
     /// `partitionValues_parsed` when present.
     fn build_unified_schema_and_expr(
-        physical_stats_schema: Option<&SchemaRef>,
+        physical_stats_read_schema: Option<&SchemaRef>,
         stats_expr: ExpressionRef,
         physical_partition_schema: Option<&SchemaRef>,
         partition_expr: ExpressionRef,
-    ) -> Option<(SchemaRef, ExpressionRef, HashSet<String>)> {
-        let partition_columns: HashSet<String> = physical_partition_schema
-            .map(|s| s.fields().map(|f| f.name().to_string()).collect())
+        is_add_expr: ExpressionRef,
+    ) -> Option<(SchemaRef, ExpressionRef, HashSet<ColumnName>)> {
+        let partition_columns: HashSet<ColumnName> = physical_partition_schema
+            .map(|s| {
+                s.fields()
+                    // Intervals are ordered, but interval data skipping is not supported.
+                    .filter(|f| {
+                        matches!(
+                            f.data_type(),
+                            DataType::Primitive(primitive)
+                                if is_skipping_eligible_datatype(primitive)
+                                    || matches!(
+                                        primitive,
+                                        PrimitiveType::Boolean | PrimitiveType::Binary
+                                    )
+                        )
+                    })
+                    .map(|f| ColumnName::new([f.name()]))
+                    .collect()
+            })
             .unwrap_or_default();
 
-        let stats_field = |stats: &SchemaRef| {
-            StructField::nullable(
-                "stats_parsed",
-                DataType::Struct(Box::new(stats.as_ref().clone())),
-            )
-        };
-        let partition_field = |ps: &SchemaRef| {
-            StructField::nullable(
-                "partitionValues_parsed",
-                DataType::Struct(Box::new(ps.as_ref().clone())),
-            )
-        };
-        let is_add_field = StructField::not_null("is_add", DataType::BOOLEAN);
-
-        // When partition columns are present, include an `is_add` boolean so that partition
-        // predicates can guard against filtering Remove rows. Derived from `path IS NOT NULL`
-        // in the input batch (Add rows have non-null path, Remove/non-file rows have null).
-        let unified_schema = match (physical_stats_schema, physical_partition_schema) {
-            (Some(stats), Some(ps)) => Arc::new(StructType::new_unchecked([
-                stats_field(stats),
-                partition_field(ps),
-                is_add_field,
-            ])),
-            (Some(stats), None) => Arc::new(StructType::new_unchecked([stats_field(stats)])),
-            (None, Some(ps)) => Arc::new(StructType::new_unchecked([
-                partition_field(ps),
-                is_add_field,
-            ])),
+        // Always include an `is_add` boolean (extracted by the caller-provided `is_add_expr`,
+        // true for Add rows and false for Remove/non-file rows) so that predicates can guard
+        // against filtering Remove rows: partition predicates and opaque-predicate rewrites are
+        // wrapped with `OR(NOT is_add, ...)` (see `guard_for_removes`).
+        let unified_schema = match (physical_stats_read_schema, physical_partition_schema) {
+            (Some(stats), Some(ps)) => schema_ref! {
+                nullable "stats_parsed": (stats.as_ref().clone()),
+                nullable "partitionValues_parsed": (ps.as_ref().clone()),
+                not_null "is_add": BOOLEAN,
+            },
+            (Some(stats), None) => schema_ref! {
+                nullable "stats_parsed": (stats.as_ref().clone()),
+                not_null "is_add": BOOLEAN,
+            },
+            (None, Some(ps)) => schema_ref! {
+                nullable "partitionValues_parsed": (ps.as_ref().clone()),
+                not_null "is_add": BOOLEAN,
+            },
             (None, None) => return None,
         };
 
-        let is_add_expr: ExpressionRef = Arc::new(Pred::is_not_null(column_expr!("path")).into());
-
         let unified_expr = match (
-            physical_stats_schema.is_some(),
+            physical_stats_read_schema.is_some(),
             physical_partition_schema.is_some(),
         ) {
             (true, true) => Arc::new(Expr::struct_from([stats_expr, partition_expr, is_add_expr])),
-            (true, false) => Arc::new(Expr::struct_from([stats_expr])),
+            (true, false) => Arc::new(Expr::struct_from([stats_expr, is_add_expr])),
             (false, true) => Arc::new(Expr::struct_from([partition_expr, is_add_expr])),
             (false, false) => return None,
         };
@@ -255,14 +366,14 @@ impl DataSkippingFilter {
 
     /// Apply the DataSkippingFilter to an EngineData batch. Returns a selection vector
     /// which can be applied to the batch to find rows that passed data skipping.
-    pub(crate) fn apply(&self, batch: &dyn EngineData) -> DeltaResult<Vec<bool>> {
+    pub(crate) fn apply(&self, batch: &dyn EngineData) -> KernelResult<Vec<bool>> {
         let start_time = Instant::now();
         let batch_len = batch.len();
 
         let file_stats = self.stats_evaluator.evaluate(batch)?;
         require!(
             file_stats.len() == batch_len,
-            Error::internal_error(format!(
+            KernelError::internal_error(format!(
                 "stats evaluator output length {} != batch length {}",
                 file_stats.len(),
                 batch_len
@@ -272,7 +383,7 @@ impl DataSkippingFilter {
         let skipping_predicate = self.skipping_evaluator.evaluate(&*file_stats)?;
         require!(
             skipping_predicate.len() == batch_len,
-            Error::internal_error(format!(
+            KernelError::internal_error(format!(
                 "skipping evaluator output length {} != batch length {}",
                 skipping_predicate.len(),
                 batch_len
@@ -285,7 +396,7 @@ impl DataSkippingFilter {
         debug_assert_eq!(selection_vector.len(), batch_len);
         require!(
             selection_vector.len() == batch_len,
-            Error::internal_error(format!(
+            KernelError::internal_error(format!(
                 "filter evaluator output length {} != batch length {}",
                 selection_vector.len(),
                 batch_len
@@ -311,24 +422,31 @@ impl DataSkippingFilter {
     }
 }
 
-/// Rewrites a predicate for parquet row group skipping in checkpoint/sidecar files.
-/// Returns `None` if the predicate is not eligible for data skipping.
+/// Rewrites `pred` for scan checkpoint and sidecar Add row-group skipping. Data references become
+/// IS NULL guarded `stats_parsed.{minValues,maxValues,nullCount}.<col>` comparisons; eligible
+/// partition references become exact, unguarded `partitionValues_parsed.<col>` values. Checkpoint
+/// Removes are irrelevant to scan replay, so partition predicates may prune their null add-side
+/// values. A bare unsupported predicate returns `None`; unsupported junction arms become NULL
+/// literals to preserve three-valued logic.
 ///
-/// Adds IS NULL guards on each stat column reference so the parquet RowGroupFilter
-/// conservatively keeps row groups containing files with missing stats (null stat values
-/// are invisible to footer min/max). For example, `col_a > 100` becomes:
-/// ```text
-/// OR(maxValues.col_a IS NULL, maxValues.col_a > 100)
-/// ```
-///
-/// Partition columns are excluded since their values live in `add.partitionValues_parsed`,
-/// not `add.stats_parsed`.
+/// `physical_partition_columns` may be narrowed to the predicate's references; pass an empty set
+/// for unpartitioned tables. `physical_floating_partition_columns` identifies FLOAT and DOUBLE
+/// partitions whose parquet min/max may omit NaNs. `physical_stats_columns` is the table-level
+/// stats membership set; references outside it fold to NULL (keeping the file).
 pub(crate) fn as_checkpoint_skipping_predicate(
     pred: &Pred,
-    partition_columns: &[String],
+    physical_partition_columns: &HashSet<ColumnName>,
+    physical_floating_partition_columns: &HashSet<ColumnName>,
+    physical_stats_columns: &HashSet<ColumnName>,
 ) -> Option<Pred> {
-    let partition_columns: HashSet<&str> = partition_columns.iter().map(String::as_str).collect();
-    NullGuardedDataSkippingPredicateCreator { partition_columns }.eval(pred)
+    CheckpointDataSkippingPredicateCreator {
+        data_skipping_columns: DataSkippingColumns {
+            physical_partition_columns,
+            physical_stats_columns,
+        },
+        physical_floating_partition_columns,
+    }
+    .eval(pred)
 }
 
 /// Maps an ordering and inversion flag to the corresponding comparison predicate.
@@ -361,7 +479,7 @@ fn collect_junction_preds(
             Some(pred) => Some(pred),
             None => keep_null.then(|| {
                 keep_null = false;
-                Pred::null_literal()
+                Pred::NULL
             }),
         })
         .collect();
@@ -389,6 +507,100 @@ fn adjust_scalar_for_max_stat_truncation(val: &Scalar) -> Scalar {
     }
 }
 
+/// The `partitionValues_parsed.<col>` reference holding a partition column's exact value, which
+/// serves as both its min and max stat. `col` is a top-level physical partition name.
+fn partition_value_expr(col: &ColumnName) -> Expr {
+    Expr::from(column_name!(PARTITION_VALUES_PARSED_NAME).join(col))
+}
+
+/// Whether a rewritten stat expression references `partitionValues_parsed`.
+fn is_partition_value_reference(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(name)
+        if name.path().first().is_some_and(|f| f == PARTITION_VALUES_PARSED_NAME))
+}
+
+/// A column carries min/max stats iff it's a primitive whose type supports min/max skipping.
+/// Boolean / Binary, Array, and Map leaves carry nullCount only. Struct columns have no per-struct
+/// stats; only their primitive leaves do, recursively.
+/// Must accept no more than `MinMaxStatsTransform` does. Otherwise the predicate creator emits refs
+/// to min/max fields the stats schema doesn't contain. Accepting less is fine: a caller may admit
+/// a VARIANT leaf to the schema, but no kernel predicate can reference it.
+fn has_min_max_stats(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype))
+}
+
+/// Column metadata shared by the data-skipping predicate creators.
+struct DataSkippingColumns<'a> {
+    /// Physical names of partition columns (always single-segment: Delta partition columns are
+    /// top-level). Stats for these come from `partitionValues_parsed.<col>` (exact values) instead
+    /// of min/max ranges; each creator applies its own partition policy.
+    physical_partition_columns: &'a HashSet<ColumnName>,
+    /// Physical leaf paths whose stats are present in `stats_parsed` (honors
+    /// `delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`, and required
+    /// columns). Must match the column set used to build `physical_stats_read_schema`; otherwise
+    /// the rewritten predicate references columns absent from the unified schema.
+    physical_stats_columns: &'a HashSet<ColumnName>,
+}
+
+impl DataSkippingColumns<'_> {
+    fn is_partition_column(&self, col: &ColumnName) -> bool {
+        self.physical_partition_columns.contains(col)
+    }
+
+    fn is_stats_column(&self, col: &ColumnName) -> bool {
+        self.physical_stats_columns.contains(col)
+    }
+
+    /// Min stat for `col`: the exact `partitionValues_parsed.<col>` value for partition columns
+    /// (it serves as both min and max), else `stats_parsed.minValues.<col>` (`None` when unindexed
+    /// or not min/max-eligible).
+    fn min_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        if self.is_partition_column(col) {
+            Some(partition_value_expr(col))
+        } else {
+            (self.is_stats_column(col) && has_min_max_stats(data_type))
+                .then(|| Expr::from(column_name!("stats_parsed", MIN_VALUES).join(col)))
+        }
+    }
+
+    /// Max stat for `col`: the exact `partitionValues_parsed.<col>` value for partition columns,
+    /// else `stats_parsed.maxValues.<col>` (`None` when unindexed or not min/max-eligible).
+    fn max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        if self.is_partition_column(col) {
+            Some(partition_value_expr(col))
+        } else {
+            (self.is_stats_column(col) && has_min_max_stats(data_type))
+                .then(|| Expr::from(column_name!("stats_parsed", MAX_VALUES).join(col)))
+        }
+    }
+
+    /// The comparison value for a max-stat check. Data-column max stats may be JSON-truncated, so
+    /// the value is widened by [`adjust_scalar_for_max_stat_truncation`]; partition values are
+    /// exact and pass through unchanged.
+    fn max_stat_comparison_value(&self, col: &ColumnName, val: &Scalar) -> Scalar {
+        if self.is_partition_column(col) {
+            val.clone()
+        } else {
+            adjust_scalar_for_max_stat_truncation(val)
+        }
+    }
+
+    /// Null count stat for `col`: `None` for partition columns (their values are exact, not
+    /// aggregated) and for data columns outside the stats set, else `stats_parsed.nullCount.<col>`.
+    fn nullcount_stat(&self, col: &ColumnName) -> Option<Expr> {
+        if self.is_partition_column(col) {
+            None
+        } else {
+            self.is_stats_column(col)
+                .then(|| Expr::from(column_name!("stats_parsed", NULL_COUNT).join(col)))
+        }
+    }
+
+    fn rowcount_stat(&self) -> Expr {
+        col!("stats_parsed", NUM_RECORDS)
+    }
+}
+
 /// Rewrites user predicates into stats-based predicates for data skipping.
 ///
 /// For data columns, rewrites to `stats_parsed.minValues.*`/`stats_parsed.maxValues.*`/
@@ -396,27 +608,29 @@ fn adjust_scalar_for_max_stat_truncation(val: &Scalar) -> Scalar {
 /// For partition columns, rewrites to `partitionValues_parsed.*` since the partition value is
 /// the exact value for every row in the file (serving as both min and max).
 struct DataSkippingPredicateCreator<'a> {
-    /// Physical names of partition columns. For these columns, stats come from
-    /// `partitionValues.<col>` (exact values) instead of min/max ranges.
-    partition_columns: &'a HashSet<String>,
+    data_skipping_columns: DataSkippingColumns<'a>,
 }
 
 impl<'a> DataSkippingPredicateCreator<'a> {
-    fn new(partition_columns: &'a HashSet<String>) -> Self {
-        Self { partition_columns }
+    fn new(
+        physical_partition_columns: &'a HashSet<ColumnName>,
+        physical_stats_columns: &'a HashSet<ColumnName>,
+    ) -> Self {
+        Self {
+            data_skipping_columns: DataSkippingColumns {
+                physical_partition_columns,
+                physical_stats_columns,
+            },
+        }
     }
 
-    fn is_partition_column(&self, col: &ColumnName) -> bool {
-        let path = col.path();
-        path.len() == 1 && self.partition_columns.contains(path[0].as_str())
-    }
-
-    /// Wraps a partition predicate with `OR(NOT is_add, pred)` to protect Remove rows from
-    /// being filtered. Remove rows have null add-side partition values, which would cause
-    /// partition predicates to incorrectly evaluate to false. The `is_add` column (derived
-    /// from `path IS NOT NULL`) ensures Removes always pass the partition filter.
+    /// Wraps a predicate with `OR(NOT is_add, pred)` to protect Remove rows from being
+    /// filtered. Used for partition predicates (Remove rows have null add-side partition
+    /// values, which would incorrectly evaluate to false) and for opaque-predicate rewrites
+    /// (op-computed verdicts bypass kernel's null-stats folding). The `is_add` column ensures
+    /// non-Add rows always pass the filter.
     fn guard_for_removes(&self, pred: Pred) -> Pred {
-        Pred::or(Pred::not(Pred::from(column_name!("is_add"))), pred)
+        Pred::or(Pred::not(column_pred!("is_add")), pred)
     }
 
     /// Keeps the file when the min/max stats of `col` are inverted: such stats bound no value.
@@ -442,24 +656,12 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
     type Output = Pred;
     type ColumnStat = Expr;
 
-    /// Retrieves the minimum value of a column. For partition columns, returns the exact
-    /// partition value (which serves as both min and max).
-    fn get_min_stat(&self, col: &ColumnName, _data_type: &DataType) -> Option<Expr> {
-        if self.is_partition_column(col) {
-            Some(joined_column_expr!("partitionValues_parsed", col))
-        } else {
-            Some(Expr::from(column_name!("stats_parsed.minValues").join(col)))
-        }
+    fn get_min_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        self.data_skipping_columns.min_stat(col, data_type)
     }
 
-    /// Retrieves the maximum value of a column. For partition columns, returns the exact
-    /// partition value.
-    fn get_max_stat(&self, col: &ColumnName, _data_type: &DataType) -> Option<Expr> {
-        if self.is_partition_column(col) {
-            Some(joined_column_expr!("partitionValues_parsed", col))
-        } else {
-            Some(Expr::from(column_name!("stats_parsed.maxValues").join(col)))
-        }
+    fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        self.data_skipping_columns.max_stat(col, data_type)
     }
 
     fn partial_cmp_min_stat(
@@ -471,16 +673,12 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
     ) -> Option<Pred> {
         let min = self.get_min_stat(col, &val.data_type())?;
         let cmp = self.eval_partial_cmp(ord, min, val, inverted)?;
-        if self.is_partition_column(col) {
+        if self.data_skipping_columns.is_partition_column(col) {
             return Some(cmp);
         }
         self.guard_for_inverted_stats(col, &val.data_type(), cmp)
     }
 
-    /// Compares a column's max stat against a literal value, adjusting for timestamp
-    /// truncation on non-partition columns. Partition values are exact and not subject to
-    /// JSON stats truncation, so no adjustment is needed. For data columns, the comparison
-    /// value is adjusted by [`adjust_scalar_for_max_stat_truncation`].
     fn partial_cmp_max_stat(
         &self,
         col: &ColumnName,
@@ -489,26 +687,22 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
         inverted: bool,
     ) -> Option<Pred> {
         let max = self.get_max_stat(col, &val.data_type())?;
-        if self.is_partition_column(col) {
-            return self.eval_partial_cmp(ord, max, val, inverted);
-        }
-        let adjusted = adjust_scalar_for_max_stat_truncation(val);
+        let adjusted = self
+            .data_skipping_columns
+            .max_stat_comparison_value(col, val);
         let cmp = self.eval_partial_cmp(ord, max, &adjusted, inverted)?;
+        if self.data_skipping_columns.is_partition_column(col) {
+            return Some(cmp);
+        }
         self.guard_for_inverted_stats(col, &val.data_type(), cmp)
     }
 
-    /// Retrieves the null count of a column. Partition columns don't have nullCount stats.
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Expr> {
-        if self.is_partition_column(col) {
-            None
-        } else {
-            Some(Expr::from(column_name!("stats_parsed.nullCount").join(col)))
-        }
+        self.data_skipping_columns.nullcount_stat(col)
     }
 
-    /// Retrieves the row count statistic.
     fn get_rowcount_stat(&self) -> Option<Expr> {
-        Some(column_expr!("stats_parsed.numRecords"))
+        Some(self.data_skipping_columns.rowcount_stat())
     }
 
     /// For partition columns, wraps the comparison with `OR(NOT is_add, comparison)` so that
@@ -521,8 +715,7 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
         inverted: bool,
     ) -> Option<Pred> {
         // Detect partition columns by the prefix set in get_min_stat/get_max_stat.
-        let is_partition = matches!(&col, Expr::Column(name)
-            if name.path().first().is_some_and(|f| f == "partitionValues_parsed"));
+        let is_partition = is_partition_value_reference(&col);
         let cmp = comparison_predicate(ord, col, val, inverted);
         Some(if is_partition {
             self.guard_for_removes(cmp)
@@ -543,8 +736,8 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
     /// wrapped with `OR(NOT is_add, ...)` to protect Remove rows from being filtered.
     /// For data columns, uses nullCount stats.
     fn eval_pred_is_null(&self, col: &ColumnName, inverted: bool) -> Option<Pred> {
-        if self.is_partition_column(col) {
-            let pv_expr = joined_column_expr!("partitionValues_parsed", col);
+        if self.data_skipping_columns.is_partition_column(col) {
+            let pv_expr = partition_value_expr(col);
             let pred = if inverted {
                 Pred::is_not_null(pv_expr)
             } else {
@@ -554,7 +747,7 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
         } else {
             let safe_to_skip = match inverted {
                 true => self.get_rowcount_stat()?, // all-null
-                false => Expr::literal(0i64),      // no-null
+                false => lit(0i64),                // no-null
             };
             Some(Pred::ne(self.get_nullcount_stat(col)?, safe_to_skip))
         }
@@ -571,13 +764,31 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
             .map(Pred::literal)
     }
 
+    // TODO(#3011): Rewrite partition CASTs over exact values through the engine evaluator.
+    fn eval_pred_cast(
+        &self,
+        _op: BinaryPredicateOp,
+        _col: &ColumnName,
+        _target: &DataType,
+        _val: &Scalar,
+        _inverted: bool,
+    ) -> Option<Pred> {
+        None
+    }
+
+    /// Rewrites an opaque predicate via its `as_data_skipping_predicate`, wrapped with
+    /// `OR(NOT is_add, ...)`. Opaque rewrites may embed op-computed verdicts (e.g. an engine
+    /// callback behind FFI) that bypass kernel's null-stats folding, so kernel itself must
+    /// guarantee that non-Add rows (Removes and other actions, which carry null stats) are never
+    /// filtered -- dropping a Remove from log replay would resurrect a deleted file.
     fn eval_pred_opaque(
         &self,
         op: &OpaquePredicateOpRef,
         exprs: &[Expr],
         inverted: bool,
     ) -> Option<Pred> {
-        op.as_data_skipping_predicate(self, exprs, inverted)
+        let pred = op.as_data_skipping_predicate(self, exprs, inverted)?;
+        Some(self.guard_for_removes(pred))
     }
 
     fn finish_eval_pred_junction(
@@ -590,59 +801,48 @@ impl DataSkippingPredicateEvaluator for DataSkippingPredicateCreator<'_> {
     }
 }
 
-/// Like [`DataSkippingPredicateCreator`] but adds IS NULL guards on stat column references
-/// for safe parquet row group filtering. Partition columns are excluded since their values
-/// live in `add.partitionValues_parsed`, not `add.stats_parsed`.
-struct NullGuardedDataSkippingPredicateCreator<'a> {
-    partition_columns: HashSet<&'a str>,
+struct CheckpointDataSkippingPredicateCreator<'a> {
+    data_skipping_columns: DataSkippingColumns<'a>,
+    physical_floating_partition_columns: &'a HashSet<ColumnName>,
 }
 
-impl NullGuardedDataSkippingPredicateCreator<'_> {
-    /// Returns true if the column is a partition column (no stats in `stats_parsed`).
-    fn is_partition_column(&self, col: &ColumnName) -> bool {
-        let path = col.path();
-        path.len() == 1 && self.partition_columns.contains(path[0].as_str())
+impl CheckpointDataSkippingPredicateCreator<'_> {
+    fn partition_min_max_may_omit_values(&self, col: &ColumnName) -> bool {
+        self.physical_floating_partition_columns.contains(col)
     }
 }
 
-impl DataSkippingPredicateEvaluator for NullGuardedDataSkippingPredicateCreator<'_> {
+impl DataSkippingPredicateEvaluator for CheckpointDataSkippingPredicateCreator<'_> {
     type Output = Pred;
     type ColumnStat = Expr;
 
-    // These stat methods produce unprefixed column references (e.g. `minValues.col`) because
-    // the checkpoint skipping path applies its own `add.stats_parsed` prefix afterward.
-    // Partition columns return None since their values live in `add.partitionValues_parsed`.
+    // Stat selection and max-stat truncation are shared through `DataSkippingColumns`. This
+    // creator also limits footer-ineligible columns and predicate shapes while applying
+    // checkpoint-specific null guards.
 
-    fn get_min_stat(&self, col: &ColumnName, _data_type: &DataType) -> Option<Expr> {
-        if self.is_partition_column(col) {
+    fn get_min_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        // Parquet footer min/max exclude NaNs, so they cannot bound every floating partition value.
+        if self.partition_min_max_may_omit_values(col) {
             return None;
         }
-        Some(joined_column_expr!("minValues", col))
+        self.data_skipping_columns.min_stat(col, data_type)
     }
 
-    fn get_max_stat(&self, col: &ColumnName, _data_type: &DataType) -> Option<Expr> {
-        if self.is_partition_column(col) {
+    fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Expr> {
+        if self.partition_min_max_may_omit_values(col) {
             return None;
         }
-        Some(joined_column_expr!("maxValues", col))
+        self.data_skipping_columns.max_stat(col, data_type)
     }
 
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Expr> {
-        if self.is_partition_column(col) {
-            return None;
-        }
-        Some(joined_column_expr!("nullCount", col))
+        self.data_skipping_columns.nullcount_stat(col)
     }
 
     fn get_rowcount_stat(&self) -> Option<Expr> {
-        Some(column_expr!("numRecords"))
+        Some(self.data_skipping_columns.rowcount_stat())
     }
 
-    /// Compares a column's max stat against a literal value, adjusting for timestamp
-    /// truncation. See [`adjust_scalar_for_max_stat_truncation`].
-    ///
-    /// No partition column guard needed: `get_max_stat` returns `None` for partition columns,
-    /// so their exact values never reach the adjustment.
     fn partial_cmp_max_stat(
         &self,
         col: &ColumnName,
@@ -651,21 +851,18 @@ impl DataSkippingPredicateEvaluator for NullGuardedDataSkippingPredicateCreator<
         inverted: bool,
     ) -> Option<Pred> {
         let max = self.get_max_stat(col, &val.data_type())?;
-        let adjusted = adjust_scalar_for_max_stat_truncation(val);
+        let adjusted = self
+            .data_skipping_columns
+            .max_stat_comparison_value(col, val);
         self.eval_partial_cmp(ord, max, &adjusted, inverted)
     }
 
-    /// Wraps a stat column comparison with an IS NULL guard.
-    ///
-    /// `col > 100` → `OR(maxValues.col IS NULL, maxValues.col > 100)`
-    ///
-    /// `col = 100` (calls this twice, once per stat):
-    /// ```text
-    /// AND(
-    ///   OR(minValues.col IS NULL, minValues.col <= 100),
-    ///   OR(maxValues.col IS NULL, maxValues.col >= 100)
-    /// )
-    /// ```
+    /// Wraps a data-stat comparison with an IS NULL guard, so a missing stat keeps the row group.
+    /// `col > 100` becomes
+    /// `OR(stats_parsed.maxValues.col IS NULL, stats_parsed.maxValues.col > 100)`.
+    /// Partition comparisons reference the typed per-Add value without a null guard. The parquet
+    /// filter evaluates that column through row-group footer bounds; null-only groups remain
+    /// unknown while mixed groups may be pruned from their non-null bounds.
     fn eval_partial_cmp(
         &self,
         ord: Ordering,
@@ -674,40 +871,66 @@ impl DataSkippingPredicateEvaluator for NullGuardedDataSkippingPredicateCreator<
         inverted: bool,
     ) -> Option<Pred> {
         let comparison = comparison_predicate(ord, col.clone(), val, inverted);
-        Some(Pred::or(Pred::is_null(col), comparison))
+        Some(if is_partition_value_reference(&col) {
+            comparison
+        } else {
+            Pred::or(Pred::is_null(col), comparison)
+        })
     }
 
-    /// No guard needed — no stat column reference. `TRUE` → `Some(true)`.
     fn eval_pred_scalar(&self, val: &Scalar, inverted: bool) -> Option<Pred> {
         KernelPredicateEvaluatorDefaults::eval_pred_scalar(val, inverted).map(Pred::literal)
     }
 
-    /// No guard needed — no stat column reference. `NULL IS NULL` → `Some(true)`.
     fn eval_pred_scalar_is_null(&self, val: &Scalar, inverted: bool) -> Option<Pred> {
         KernelPredicateEvaluatorDefaults::eval_pred_scalar_is_null(val, inverted).map(Pred::literal)
     }
 
-    /// IS NULL guard on nullCount stat.
-    ///
-    /// `IS NULL` → `OR(nullCount.col IS NULL, nullCount.col != 0)`:
-    /// column vs literal — RowGroupFilter can evaluate via footer stats.
-    ///
-    /// `IS NOT NULL` → returns `None`. The unguarded version produces
-    /// `nullCount.col != numRecords`, which is column vs column. The RowGroupFilter can
-    /// only resolve one column at a time, so it can never prune with this predicate.
+    /// Rewrites casts over exact per-Add partition values.
+    fn eval_pred_cast(
+        &self,
+        op: BinaryPredicateOp,
+        col: &ColumnName,
+        target: &DataType,
+        val: &Scalar,
+        inverted: bool,
+    ) -> Option<Pred> {
+        if !self.data_skipping_columns.is_partition_column(col) {
+            return None;
+        }
+        let ord = match op {
+            BinaryPredicateOp::LessThan => Ordering::Less,
+            BinaryPredicateOp::Equal => Ordering::Equal,
+            BinaryPredicateOp::GreaterThan => Ordering::Greater,
+            BinaryPredicateOp::Distinct | BinaryPredicateOp::In => return None,
+        };
+        let cast = Expr::cast(partition_value_expr(col), target.clone());
+        Some(comparison_predicate(ord, cast, val, inverted))
+    }
+
+    /// Partition NULL checks use the exact parsed value. Data `IS NULL` uses a guarded null count;
+    /// data `IS NOT NULL` remains unsupported because row-group filtering cannot compare it with
+    /// `numRecords`.
     // TODO(#1873): IS NOT NULL pruning requires cross-column range comparison in RowGroupFilter.
     // Skippable when the nullCount and numRecords ranges don't overlap (e.g. nullCount in
     // [0, 0] vs numRecords in [500, 2000] proves all files have non-null values).
     fn eval_pred_is_null(&self, col: &ColumnName, inverted: bool) -> Option<Pred> {
+        if self.data_skipping_columns.is_partition_column(col) {
+            let partition_value = partition_value_expr(col);
+            return Some(if inverted {
+                Pred::is_not_null(partition_value)
+            } else {
+                Pred::is_null(partition_value)
+            });
+        }
         if inverted {
             return None; // IS NOT NULL: column vs column, can't prune (#1873)
         }
         let nullcount = self.get_nullcount_stat(col)?;
-        let comparison = Pred::ne(nullcount.clone(), Expr::literal(0i64));
+        let comparison = Pred::ne(nullcount.clone(), lit(0i64));
         Some(Pred::or(Pred::is_null(nullcount), comparison))
     }
 
-    /// No guard needed — no stat column reference. `5 < 10` → `Some(true)`.
     fn eval_pred_binary_scalars(
         &self,
         op: BinaryPredicateOp,
@@ -719,9 +942,9 @@ impl DataSkippingPredicateEvaluator for NullGuardedDataSkippingPredicateCreator<
             .map(Pred::literal)
     }
 
-    /// Unsupported. Opaque predicates can construct stat column references directly,
-    /// bypassing IS NULL guards and risking false pruning. Returns `None` to conservatively
-    /// drop these from the skipping predicate.
+    /// Unsupported. Opaque predicates can construct data-stat references directly, bypassing IS
+    /// NULL guards and risking false pruning when a live Add has missing stats. Returns `None` to
+    /// conservatively drop these from the skipping predicate.
     fn eval_pred_opaque(
         &self,
         _op: &OpaquePredicateOpRef,
@@ -731,11 +954,11 @@ impl DataSkippingPredicateEvaluator for NullGuardedDataSkippingPredicateCreator<
         None
     }
 
-    /// Combines sub-predicates with AND/OR. `col_a > 100 AND col_b < 50` →
+    /// Combines sub-predicates with AND/OR. `col_a > 100 AND col_b < 50` becomes
     /// ```text
     /// AND(
-    ///   OR(maxValues.col_a IS NULL, maxValues.col_a > 100),
-    ///   OR(minValues.col_b IS NULL, minValues.col_b < 50)
+    ///   OR(stats_parsed.maxValues.col_a IS NULL, stats_parsed.maxValues.col_a > 100),
+    ///   OR(stats_parsed.minValues.col_b IS NULL, stats_parsed.minValues.col_b < 50)
     /// )
     /// ```
     fn finish_eval_pred_junction(

@@ -11,14 +11,15 @@ The `create_table` function returns a builder that you configure and then commit
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
 # use delta_kernel::committer::FileSystemCommitter;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -27,20 +28,24 @@ let schema = Arc::new(StructType::try_new([
     StructField::nullable("age", DataType::INTEGER),
 ])?);
 
-create_table(url.as_str(), schema, "my-app/1.0")
+create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
 # Ok(())
 # }
 ```
 
-The three required arguments are:
+The required arguments are:
 - **`path`**: Where to create the table (local path or URI like `s3://bucket/path`)
 - **`schema`**: The table's column definitions as a `StructType`
 - **`engine_info`**: A string identifying your application (stored in the commit log)
+- **`data_change`**: Whether added files change logical data; use `true` for new records
 
 `.build()` validates the inputs and creates a `CreateTableTransaction`. `.commit()` writes
 version 0 of the table, producing the initial Protocol and Metadata actions.
+
+You cannot change `data_change` on the builder or transaction. Kernel preserves the value
+through commit, including when you create an empty table.
 
 ## Defining a schema
 
@@ -48,8 +53,8 @@ Schemas are built from `StructField`s, each with a name, data type, and nullabil
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 use std::sync::Arc;
 use delta_kernel::schema::{ArrayType, DataType, MapType, StructField, StructType};
 
@@ -93,20 +98,21 @@ You can set custom application properties on the table:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
 # use delta_kernel::committer::FileSystemCommitter;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 # let schema = Arc::new(StructType::try_new([
 #     StructField::not_null("id", DataType::INTEGER),
 # ])?);
-create_table(url.as_str(), schema, "my-app/1.0")
+create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .with_table_properties([
         ("myapp.version", "2.0"),
         ("myapp.owner", "data-team"),
@@ -128,15 +134,16 @@ layout for queries that filter on the clustering columns:
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
 # use delta_kernel::committer::FileSystemCommitter;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
 # use delta_kernel::transaction::data_layout::DataLayout;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -145,7 +152,7 @@ let schema = Arc::new(StructType::try_new([
     StructField::nullable("timestamp", DataType::TIMESTAMP),
 ])?);
 
-create_table(url.as_str(), schema, "my-app/1.0")
+create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .with_data_layout(DataLayout::clustered(["region", "timestamp"]))
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
@@ -158,13 +165,13 @@ treats each string as a single top-level column name. To cluster on a nested col
 construct the `DataLayout::Clustered` variant directly with a multi-segment `ColumnName`:
 
 ```rust,ignore
-use delta_kernel::expressions::ColumnName;
+use delta_kernel::expressions::column_name;
 use delta_kernel::transaction::data_layout::DataLayout;
 
 let layout = DataLayout::Clustered {
     columns: vec![
-        ColumnName::new(["region"]),
-        ColumnName::new(["address", "city"]),
+        column_name!("region"),
+        column_name!("address", "city"),
     ],
 };
 ```
@@ -183,15 +190,16 @@ entire directories when filtering on those columns.
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
 # use delta_kernel::committer::FileSystemCommitter;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::schema::{DataType, StructField, StructType};
 # use delta_kernel::transaction::create_table::create_table;
 # use delta_kernel::transaction::data_layout::DataLayout;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/table")?;
 # let engine = DefaultEngine::builder(store_from_url(&url)?).build();
 let schema = Arc::new(StructType::try_new([
@@ -201,7 +209,7 @@ let schema = Arc::new(StructType::try_new([
     StructField::not_null("month", DataType::INTEGER),
 ])?);
 
-create_table(url.as_str(), schema, "my-app/1.0")
+create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
     .with_data_layout(DataLayout::partitioned(["year", "month"]))
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
@@ -224,12 +232,12 @@ create_table(url.as_str(), schema, "my-app/1.0")
 - **At least one partition column**: if `DataLayout::partitioned(...)` is used, the column
   list cannot be empty.
 
-### Physical vs. logical schema
+### Where partition values live
 
-Partition column values are stored in the directory path rather than inside the data files
-themselves. When you call `WriteContext::physical_schema()`, the returned schema excludes
-partition columns. Your connector writes data files using the physical schema, and Kernel
-reconstructs the full logical schema (including partition values from the path) at read time.
+Partition column values are stored in the `partitionValues` field of each `add` action in
+the transaction log rather than inside the data files, although specific table
+features may additionally materialize them into the data files; see
+[Writing to Partitioned Tables](./partitioned_writes.md).
 
 > [!NOTE]
 > Partitioning and clustering are mutually exclusive. You can call `with_data_layout()` with
@@ -255,22 +263,22 @@ persisted:
 
 ```rust,ignore
 match txn.commit(&engine)? {
-    CommitResult::CommittedTransaction(committed) => {
+    CommitResult::Committed(committed) => {
         println!("Created table at version {}", committed.commit_version());
     }
-    CommitResult::ConflictedTransaction(_) => {
+    CommitResult::Conflicted(_) => {
         // Another writer created the table concurrently
     }
-    CommitResult::RetryableTransaction(retry) => {
+    CommitResult::Retryable(retry) => {
         // Transient I/O error. Safe to retry.
         println!("Retryable error: {}", retry.error);
     }
 }
 ```
 
-For table creation, `CommittedTransaction` is the expected result (version 0).
-`ConflictedTransaction` means another process created the table between your existence
-check and commit. `RetryableTransaction` indicates a transient error.
+For table creation, `CommitResult::Committed` is the expected result (version 0).  `Conflicted`
+means another process created the table between your existence check and commit. `Retryable`
+indicates a transient error.
 
 ## Validations
 

@@ -7,7 +7,7 @@ use url::Url;
 use crate::action_reconciliation::{
     ActionReconciliationIterator, ActionReconciliationIteratorState,
 };
-use crate::actions::{Add, ADD_NAME};
+use crate::actions::{Add, ADD_NAME, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use crate::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StructArray};
 use crate::arrow::datatypes::{ArrowPrimitiveType, Int32Type, Int64Type};
 use crate::checkpoint::sidecar::{SidecarSplitter, SingleSidecarDataIterator};
@@ -19,15 +19,14 @@ use crate::checkpoint::tests::{
 use crate::checkpoint::CheckpointWriter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::arrow_expression::ArrowEvaluationHandler;
-use crate::engine::default::executor::tokio::TokioMultiThreadExecutor;
-use crate::engine::default::DefaultEngineBuilder;
+use crate::engine::sync::SyncEngine;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
 use crate::object_store::ObjectStoreExt as _;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use crate::schema::{DataType, StructField, StructType};
-use crate::utils::test_utils::Action;
-use crate::{DeltaResult, Engine, EngineData, Snapshot};
+use crate::schema::{schema, schema_ref, DataType, StructType};
+use crate::unit_test_utils::Action;
+use crate::{Engine, EngineData, KernelResult, Snapshot};
 
 struct CheckpointParts {
     sidecar_files: Vec<Url>,
@@ -43,14 +42,10 @@ fn generate_checkpoint_parts(
     writer: &CheckpointWriter,
     engine: &dyn Engine,
     file_actions_per_sidecar_hint: usize,
-) -> DeltaResult<CheckpointParts> {
+) -> KernelResult<CheckpointParts> {
     let data_iter = writer.checkpoint_data(engine)?;
     let iter_state = data_iter.state();
-    let output_schema = writer
-        .checkpoint_output_schema
-        .get()
-        .cloned()
-        .expect("checkpoint_output_schema should be set by checkpoint_data");
+    let output_schema = writer.output_schema.clone();
 
     let splitter = SidecarSplitter::new_mut_shared(
         data_iter,
@@ -92,14 +87,9 @@ fn generate_checkpoint_parts(
     })
 }
 
-/// Helper to build a DefaultEngine with multi-thread executor.
-fn new_multi_thread_engine(store: Arc<InMemory>) -> impl Engine {
-    let executor = Arc::new(TokioMultiThreadExecutor::new(
-        tokio::runtime::Handle::current(),
-    ));
-    DefaultEngineBuilder::new(store)
-        .with_task_executor(executor)
-        .build()
+/// Helper to build a SyncEngine backed by an in-memory store.
+fn new_sync_engine(store: Arc<InMemory>) -> impl Engine {
+    SyncEngine::new_with_store(store)
 }
 
 struct ExpectedNonFileContent<'a> {
@@ -288,9 +278,9 @@ fn verify_non_file_batches(batches: &[Box<dyn EngineData>], expected: &ExpectedN
 /// Verifies: exactly 1 sidecar file, non-file batches buffered, iterator exhausted,
 /// action counts correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_single_sidecar() -> DeltaResult<()> {
+async fn test_generate_sidecars_single_sidecar() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_multi_thread_engine(store.clone());
+    let engine = new_sync_engine(store.clone());
 
     write_commit_to_store(
         &store,
@@ -317,7 +307,7 @@ async fn test_generate_sidecars_single_sidecar() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     let result = generate_checkpoint_parts(&writer, &engine, usize::MAX)?;
 
@@ -351,9 +341,9 @@ async fn test_generate_sidecars_single_sidecar() -> DeltaResult<()> {
 /// batches with both file and non-file actions correctly split, and the row count of the
 /// file and non-file batches is correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_multiple_chunks() -> DeltaResult<()> {
+async fn test_generate_sidecars_multiple_chunks() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_multi_thread_engine(store.clone());
+    let engine = new_sync_engine(store.clone());
 
     // Commit 0: v2 protocol + metadata + 3 adds (mixed batch of file and non-file actions)
     write_commit_to_store(
@@ -395,7 +385,7 @@ async fn test_generate_sidecars_multiple_chunks() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // hint=3: with DefaultEngine, each commit is one batch. Reconciliation replays
     // in reverse: commit 3 (1 add), commit 2 (2 adds + 1 remove = 3 file rows),
@@ -461,9 +451,9 @@ async fn test_generate_sidecars_multiple_chunks() -> DeltaResult<()> {
 /// V2 table with adds across multiple commits, hint=1 (very small).
 /// Verifies: produces multiple sidecar files, splitter is exhausted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_hint_one_per_batch() -> DeltaResult<()> {
+async fn test_generate_sidecars_hint_one_per_batch() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_multi_thread_engine(store.clone());
+    let engine = new_sync_engine(store.clone());
 
     write_commit_to_store(
         &store,
@@ -497,7 +487,7 @@ async fn test_generate_sidecars_hint_one_per_batch() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     // hint=1: each batch exceeds the hint, so each gets its own sidecar.
     let result = generate_checkpoint_parts(&writer, &engine, 1)?;
@@ -531,9 +521,9 @@ async fn test_generate_sidecars_hint_one_per_batch() -> DeltaResult<()> {
 /// 4. Validate the output schema includes `stats_parsed` and `partitionValues_parsed`.
 /// 5. Validate the actual values in `stats_parsed` and `partitionValues_parsed` match the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generate_sidecars_stats_and_partition_values() -> DeltaResult<()> {
+async fn test_generate_sidecars_stats_and_partition_values() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_multi_thread_engine(store.clone());
+    let engine = new_sync_engine(store.clone());
 
     write_commit_to_store(
         &store,
@@ -565,7 +555,7 @@ async fn test_generate_sidecars_stats_and_partition_values() -> DeltaResult<()> 
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     let data_iter = writer.checkpoint_data(&engine)?;
     let mut all_batches = Vec::new();
@@ -576,10 +566,7 @@ async fn test_generate_sidecars_stats_and_partition_values() -> DeltaResult<()> 
     }
 
     // Validate the checkpoint data schema
-    let schema = writer
-        .checkpoint_output_schema
-        .get()
-        .expect("should be cached after checkpoint_data");
+    let schema = &writer.output_schema;
     let add_field = schema.field(ADD_NAME).expect("schema should have 'add'");
     if let DataType::Struct(ref add_struct) = add_field.data_type {
         assert!(
@@ -626,17 +613,14 @@ async fn test_generate_sidecars_stats_and_partition_values() -> DeltaResult<()> 
                 .column_by_name("stats_parsed")
                 .unwrap()
                 .as_struct();
-            assert_eq!(
-                struct_field_value::<Int64Type>(stats, "numRecords", row),
-                42
-            );
-            let min_vals = stats.column_by_name("minValues").unwrap().as_struct();
+            assert_eq!(struct_field_value::<Int64Type>(stats, NUM_RECORDS, row), 42);
+            let min_vals = stats.column_by_name(MIN_VALUES).unwrap().as_struct();
             assert_eq!(struct_field_value::<Int64Type>(min_vals, "id", row), 1);
             assert_eq!(struct_field_string(min_vals, "name", row), "alice");
-            let max_vals = stats.column_by_name("maxValues").unwrap().as_struct();
+            let max_vals = stats.column_by_name(MAX_VALUES).unwrap().as_struct();
             assert_eq!(struct_field_value::<Int64Type>(max_vals, "id", row), 100);
             assert_eq!(struct_field_string(max_vals, "name", row), "zoe");
-            let null_count = stats.column_by_name("nullCount").unwrap().as_struct();
+            let null_count = stats.column_by_name(NULL_COUNT).unwrap().as_struct();
             assert_eq!(struct_field_value::<Int64Type>(null_count, "id", row), 0);
             assert_eq!(struct_field_value::<Int64Type>(null_count, "name", row), 5);
         }
@@ -649,9 +633,9 @@ async fn test_generate_sidecars_stats_and_partition_values() -> DeltaResult<()> 
 /// V2 table with only protocol + metadata (no adds/removes).
 /// Verifies: SidecarSplitter yields no file-action rows and buffers all non-file actions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_splitter_no_file_actions() -> DeltaResult<()> {
+async fn test_splitter_no_file_actions() -> KernelResult<()> {
     let (store, _) = new_in_memory_store();
-    let engine = new_multi_thread_engine(store.clone());
+    let engine = new_sync_engine(store.clone());
 
     write_commit_to_store(
         &store,
@@ -665,14 +649,10 @@ async fn test_splitter_no_file_actions() -> DeltaResult<()> {
 
     let table_root = Url::parse("memory:///")?;
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer()?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
 
     let data_iter = writer.checkpoint_data(&engine)?;
-    let output_schema = writer
-        .checkpoint_output_schema
-        .get()
-        .cloned()
-        .expect("checkpoint_output_schema should be set by checkpoint_data");
+    let output_schema = writer.output_schema.clone();
 
     let splitter = SidecarSplitter::new_mut_shared(
         data_iter,
@@ -706,30 +686,30 @@ async fn test_splitter_no_file_actions() -> DeltaResult<()> {
 
 /// Dummy struct type used as the data type for add/remove fields in schema validation tests.
 fn dummy_struct() -> DataType {
-    StructType::new_unchecked([]).into()
+    schema! {}.into()
 }
 
 #[rstest]
 #[case::missing_add(
-    StructType::new_unchecked([StructField::nullable("remove", dummy_struct())]),
+    schema! { nullable "remove": (dummy_struct()) },
     "missing 'add'"
 )]
 #[case::missing_remove(
-    StructType::new_unchecked([StructField::nullable("add", dummy_struct())]),
+    schema! { nullable "add": (dummy_struct()) },
     "missing 'remove'"
 )]
 #[case::non_nullable_add(
-    StructType::new_unchecked([
-        StructField::not_null("add", dummy_struct()),
-        StructField::nullable("remove", dummy_struct()),
-    ]),
+    schema! {
+        not_null "add": (dummy_struct()),
+        nullable "remove": (dummy_struct()),
+    },
     "'add' field must be nullable"
 )]
 #[case::non_nullable_remove(
-    StructType::new_unchecked([
-        StructField::nullable("add", dummy_struct()),
-        StructField::not_null("remove", dummy_struct()),
-    ]),
+    schema! {
+        nullable "add": (dummy_struct()),
+        not_null "remove": (dummy_struct()),
+    },
     "'remove' field must be nullable"
 )]
 fn test_splitter_rejects_invalid_schema(#[case] schema: StructType, #[case] expected_msg: &str) {
@@ -745,11 +725,10 @@ fn test_splitter_rejects_invalid_schema(#[case] schema: StructType, #[case] expe
 
 #[test]
 fn test_single_sidecar_data_iterator_rejects_zero_max_file_actions_hint() {
-    let schema: Arc<StructType> = StructType::new_unchecked([
-        StructField::nullable("add", dummy_struct()),
-        StructField::nullable("remove", dummy_struct()),
-    ])
-    .into();
+    let schema = schema_ref! {
+        nullable "add": (dummy_struct()),
+        nullable "remove": (dummy_struct()),
+    };
     let iter = ActionReconciliationIterator::new(Box::new(std::iter::empty()));
     let splitter = SidecarSplitter::new_mut_shared(iter, &ArrowEvaluationHandler, schema).unwrap();
     let result = SingleSidecarDataIterator::new(splitter, 0);

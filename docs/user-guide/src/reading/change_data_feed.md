@@ -23,11 +23,12 @@ across the requested range.
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::table_changes::TableChanges;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/my-table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -42,11 +43,12 @@ table at the time of the call.
 
 ```rust,no_run
 # extern crate delta_kernel;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# extern crate delta_kernel_default_engine;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::table_changes::TableChanges;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/my-table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -62,7 +64,7 @@ let table_changes = TableChanges::try_new(url, &engine, 0, None)?;
 - The table schema at the start and end versions must be identical.
 - No unsupported reader features (other than deletion vectors) are enabled.
 
-If any check fails, it returns an `Error`.
+If any check fails, it returns a `KernelError`.
 
 ## CDF metadata columns
 
@@ -86,13 +88,14 @@ project columns with `with_schema` and filter rows with `with_predicate`.
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
-# use delta_kernel::expressions::{column_expr, Scalar};
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
+# use delta_kernel::expressions::{col, lit};
 # use delta_kernel::table_changes::TableChanges;
-# use delta_kernel::{DeltaResult, Predicate};
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::{KernelResult, Predicate};
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/my-table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
@@ -103,7 +106,7 @@ let schema = table_changes
     .project(&["name", "age", "_change_type", "_commit_version"])?;
 
 // 2. Build a predicate on table columns
-let predicate = Arc::new(Predicate::gt(column_expr!("age"), Scalar::from(25)));
+let predicate = Arc::new(Predicate::gt(col!("age"), lit(25)));
 
 // 3. Build and execute the scan
 let scan = table_changes
@@ -125,9 +128,10 @@ If you skip `with_predicate`, no filtering is applied.
 
 > [!NOTE]
 > Predicates on the CDF metadata columns (`_change_type`, `_commit_version`,
-> `_commit_timestamp`) are not currently supported. Apply predicates only to regular table
-> columns. Filtering on CDF columns after the scan returns is still possible in your
-> connector code.
+> `_commit_timestamp`) are accepted but have no effect. Kernel doesn't apply them during
+> file pruning because CDF metadata is synthesized during scan execution, not read from
+> data files. Apply such filters in your connector code after the scan returns. See
+> [issue #525](https://github.com/delta-io/delta-kernel-rs/issues/525).
 
 > [!NOTE]
 > Like regular scans, CDF filtering is best-effort. The scan may return rows that do not
@@ -142,12 +146,13 @@ after building the scan), use `scan_builder` on an `Arc<TableChanges>` instead o
 
 ```rust,no_run
 # extern crate delta_kernel;
+# extern crate delta_kernel_default_engine;
 # use std::sync::Arc;
-# use delta_kernel::engine::default::DefaultEngine;
-# use delta_kernel::engine::default::storage::store_from_url;
+# use delta_kernel_default_engine::DefaultEngine;
+# use delta_kernel_default_engine::storage::store_from_url;
 # use delta_kernel::table_changes::TableChanges;
-# use delta_kernel::DeltaResult;
-# fn example() -> DeltaResult<()> {
+# use delta_kernel::KernelResult;
+# fn example() -> KernelResult<()> {
 # let url = delta_kernel::try_parse_uri("/tmp/my-table")?;
 # let store = store_from_url(&url)?;
 # let engine = DefaultEngine::builder(store).build();
