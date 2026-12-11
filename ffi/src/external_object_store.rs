@@ -8,8 +8,9 @@
 //! The callbacks are blocking. The kernel calls them on the blocking thread pool of the tokio
 //! runtime of the engine, concurrently from several threads.
 //!
-//! Paths cross the boundary decoded, as the keys of the objects: the kernel passes keys to the
-//! callbacks, and the engine returns the keys of the listed objects.
+//! The key of an object is its [`Path`] as it is, as for the object store clients of
+//! `object_store`: the kernel passes `Path::as_ref` to the callbacks, and a listed key becomes a
+//! path with [`Path::parse`]. Thus the order of the keys is the order of the paths.
 //!
 //! [`builder_with_external_object_store`]: crate::builder_with_external_object_store
 
@@ -250,7 +251,7 @@ impl OwnedStorage {
     }
 
     fn get(&self, location: Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
-        let key = object_key(&location)?;
+        let key = location.as_ref().to_string();
         if let Some(range) = &options.range {
             range.is_valid().map_err(generic_error)?;
         }
@@ -321,16 +322,8 @@ impl OwnedStorage {
         prefix: Option<Path>,
         offset: Option<Path>,
     ) -> ObjectStoreResult<Vec<ObjectMeta>> {
-        let prefix_key = prefix
-            .as_ref()
-            .map(object_key)
-            .transpose()?
-            .unwrap_or_default();
-        let start_after = offset
-            .as_ref()
-            .map(object_key)
-            .transpose()?
-            .unwrap_or_default();
+        let prefix_key = prefix.as_ref().map(Path::as_ref).unwrap_or_default();
+        let start_after = offset.as_ref().map(Path::as_ref).unwrap_or_default();
 
         let mut sink = ObjectsSink::default();
         let mut out = EngineExecResult::Uninit;
@@ -393,7 +386,7 @@ extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>)
     let result = unsafe { objects.try_as_slice() }.and_then(|objects| {
         objects
             .iter()
-            .map(|object| object_meta(object))
+            .map(object_meta)
             .collect::<Result<Vec<_>, _>>()
     });
     match result {
@@ -412,8 +405,10 @@ fn object_meta(object: &ExternalObject) -> Result<ObjectMeta, KernelError> {
                 object.meta.last_modified_ms
             ))
         })?;
+    let location = Path::parse(path)
+        .map_err(|error| KernelError::generic(format!("invalid listed key `{path}`: {error}")))?;
     Ok(ObjectMeta {
-        location: Path::from(path),
+        location,
         last_modified,
         size: object.meta.size,
         e_tag: None,
@@ -442,14 +437,6 @@ fn engine_error(error: EngineExecError, key: &str) -> ObjectStoreError {
     } else {
         generic_error(error)
     }
-}
-
-/// The key of the object at `location`: the path with its parts percent-decoded.
-fn object_key(location: &Path) -> ObjectStoreResult<String> {
-    percent_encoding::percent_decode_str(location.as_ref())
-        .decode_utf8()
-        .map(|key| key.into_owned())
-        .map_err(generic_error)
 }
 
 async fn run_blocking<T, F>(f: F) -> ObjectStoreResult<T>
@@ -565,15 +552,18 @@ mod tests {
     extern "C" fn list(
         context: *mut c_void,
         prefix: KernelStringSlice,
-        _start_after: KernelStringSlice,
+        start_after: KernelStringSlice,
         sink: *mut c_void,
         push: ExternalPushObjectsFn,
         out: *mut EngineExecResult<bool>,
     ) {
         let prefix: &str = unsafe { TryFromStringSlice::try_from_slice(&prefix) }.unwrap();
+        let start_after: &str =
+            unsafe { TryFromStringSlice::try_from_slice(&start_after) }.unwrap();
         let root = &directory(context).root;
         let mut files = Vec::new();
         list_directory(root, &root.join(prefix), &mut files);
+        files.retain(|(key, _)| key.as_str() > start_after);
         let objects: Vec<_> = files
             .iter()
             .map(|(key, size)| ExternalObject {
@@ -623,7 +613,7 @@ mod tests {
     #[tokio::test]
     async fn get_reads_whole_objects_ranges_and_metadata() {
         let (_dir, store, _freed) = test_store();
-        let path = Path::from("table/a b#c.parquet");
+        let path = Path::parse("table/a b#c.parquet").unwrap();
 
         let whole = store.get(&path).await.unwrap();
         assert_eq!(whole.meta.size, 10);
@@ -682,6 +672,46 @@ mod tests {
                 "table/_delta_log/00000000000000000001.json",
                 "table/_delta_log/00000000000000000002.json",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_are_paths_as_they_are() {
+        // The URL of the object `table/dv%41.bin` has `%2541`, which the kernel decodes once.
+        let (dir, store, _freed) = test_store();
+        std::fs::create_dir_all(dir.path().join("keys")).unwrap();
+        for name in ["keys/a!b", "keys/a#b", "keys/a$b", "keys/a%41b"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+
+        let path = Path::from_url_path("/keys/a%2541b").unwrap();
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            Bytes::from("keys/a%41b")
+        );
+
+        let list = |offset: Option<Path>| {
+            let store = &store;
+            async move {
+                let prefix = Path::parse("keys").unwrap();
+                let stream = match &offset {
+                    Some(offset) => store.list_with_offset(Some(&prefix), offset),
+                    None => store.list(Some(&prefix)),
+                };
+                stream
+                    .map_ok(|meta| meta.location.as_ref().to_string())
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            list(None).await,
+            vec!["keys/a!b", "keys/a#b", "keys/a$b", "keys/a%41b"]
+        );
+        assert_eq!(
+            list(Some(Path::parse("keys/a#b").unwrap())).await,
+            vec!["keys/a$b", "keys/a%41b"]
         );
     }
 
