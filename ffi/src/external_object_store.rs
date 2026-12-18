@@ -66,7 +66,8 @@ pub type ExternalPushObjectsFn =
 
 /// Reads the bytes `[offset, min(offset + length, size))` of the object at `path` and pushes them
 /// to `sink` with `push`, in order, in any number of calls. A `length` of 0 reads only the
-/// metadata, and `u64::MAX` reads up to the end of the object.
+/// metadata, and `u64::MAX` reads up to the end of the object. When `from_end` is true, reads the
+/// last `min(length, size)` bytes of the object instead, and `offset` is ignored.
 ///
 /// Writes the metadata of the whole object into `out` on success. A missing object is a failure
 /// with [`FFIKernelError::FileNotFoundError`].
@@ -75,6 +76,7 @@ pub type ExternalReadFn = extern "C" fn(
     path: KernelStringSlice,
     offset: u64,
     length: u64,
+    from_end: bool,
     sink: *mut c_void,
     push: ExternalPushBytesFn,
     out: *mut EngineExecResult<ExternalObjectMeta>,
@@ -231,6 +233,7 @@ impl OwnedStorage {
         key: &str,
         offset: u64,
         length: u64,
+        from_end: bool,
     ) -> ObjectStoreResult<(Vec<u8>, ExternalObjectMeta)> {
         let mut sink = BytesSink::default();
         let mut out = EngineExecResult::Uninit;
@@ -239,6 +242,7 @@ impl OwnedStorage {
             kernel_string_slice!(key),
             offset,
             length,
+            from_end,
             &mut sink as *mut BytesSink as *mut c_void,
             push_bytes,
             &mut out,
@@ -256,17 +260,14 @@ impl OwnedStorage {
             range.is_valid().map_err(generic_error)?;
         }
 
-        let (offset, length) = match &options.range {
-            _ if options.head => (0, 0),
-            None => (0, u64::MAX),
-            Some(GetRange::Bounded(range)) => (range.start, range.end - range.start),
-            Some(GetRange::Offset(offset)) => (*offset, u64::MAX),
-            Some(GetRange::Suffix(suffix)) => {
-                let (_, meta) = self.read(&key, 0, 0)?;
-                (meta.size.saturating_sub(*suffix), u64::MAX)
-            }
+        let (offset, length, from_end) = match &options.range {
+            _ if options.head => (0, 0, false),
+            None => (0, u64::MAX, false),
+            Some(GetRange::Bounded(range)) => (range.start, range.end - range.start, false),
+            Some(GetRange::Offset(offset)) => (*offset, u64::MAX, false),
+            Some(GetRange::Suffix(suffix)) => (0, *suffix, true),
         };
-        let (data, external_meta) = self.read(&key, offset, length)?;
+        let (data, external_meta) = self.read(&key, offset, length, from_end)?;
 
         let last_modified = chrono::DateTime::from_timestamp_millis(external_meta.last_modified_ms)
             .ok_or_else(|| {
@@ -484,6 +485,7 @@ mod tests {
     struct Directory {
         root: PathBuf,
         freed: Arc<AtomicUsize>,
+        reads: AtomicUsize,
     }
 
     fn directory(context: *mut c_void) -> &'static Directory {
@@ -502,14 +504,21 @@ mod tests {
         path: KernelStringSlice,
         offset: u64,
         length: u64,
+        from_end: bool,
         sink: *mut c_void,
         push: ExternalPushBytesFn,
         out: *mut EngineExecResult<ExternalObjectMeta>,
     ) {
         let path: &str = unsafe { TryFromStringSlice::try_from_slice(&path) }.unwrap();
         let file = directory(context).root.join(path);
+        directory(context).reads.fetch_add(1, Ordering::SeqCst);
         let result = match std::fs::read(&file) {
             Ok(data) => {
+                let offset = if from_end {
+                    (data.len() as u64).saturating_sub(length)
+                } else {
+                    offset
+                };
                 let start = (offset as usize).min(data.len());
                 let end = (start as u64).saturating_add(length).min(data.len() as u64) as usize;
                 let chunk = &data[start..end];
@@ -587,7 +596,11 @@ mod tests {
 
     fn storage(root: PathBuf, freed: Arc<AtomicUsize>) -> ExternalObjectStorage {
         ExternalObjectStorage {
-            context: Box::into_raw(Box::new(Directory { root, freed })) as *mut c_void,
+            context: Box::into_raw(Box::new(Directory {
+                root,
+                freed,
+                reads: AtomicUsize::new(0),
+            })) as *mut c_void,
             read,
             list,
             free_context,
@@ -636,6 +649,22 @@ mod tests {
             .unwrap();
         assert_eq!(suffix.range, 7..10);
         assert_eq!(suffix.bytes().await.unwrap(), Bytes::from("789"));
+
+        let reads = &directory(store.storage.0.context).reads;
+        let reads_before = reads.load(Ordering::SeqCst);
+        let longer_suffix = store
+            .get_opts(
+                &path,
+                GetOptions {
+                    range: Some(GetRange::Suffix(20)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(longer_suffix.range, 0..10);
+        assert_eq!(longer_suffix.bytes().await.unwrap(), Bytes::from("0123456789"));
+        assert_eq!(reads.load(Ordering::SeqCst), reads_before + 1);
 
         let meta = store.head(&path).await.unwrap();
         assert_eq!(meta.size, 10);
