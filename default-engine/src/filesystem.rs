@@ -75,7 +75,9 @@ async fn list_from_impl(
             // Unlike set_path, this escapes literal '%' characters in object keys.
             location
                 .path_segments_mut()
-                .map_err(|()| Error::InvalidTableLocation(format!("Invalid listing URL: {path}")))?
+                .map_err(|()| {
+                    KernelError::InvalidTableLocation(format!("Invalid listing URL: {path}"))
+                })?
                 .clear()
                 .extend(meta.location.parts());
             Ok(FileMeta {
@@ -491,7 +493,7 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(&error, Error::InvalidTableLocation(message)
+            matches!(&error, KernelError::InvalidTableLocation(message)
                 if message == "Invalid listing URL: mailto:table/"),
             "unexpected error: {error:?}"
         );
