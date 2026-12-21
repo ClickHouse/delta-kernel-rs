@@ -61,8 +61,11 @@ pub type ExternalPushBytesFn = extern "C" fn(sink: *mut c_void, data: KernelByte
 
 /// Appends `objects` to `sink`. The objects and their paths are borrowed for the call, which
 /// copies them.
+///
+/// Returns false when the kernel needs no more objects: the engine should then stop listing and
+/// report success.
 pub type ExternalPushObjectsFn =
-    extern "C" fn(sink: *mut c_void, objects: FfiSlice<ExternalObject>);
+    extern "C" fn(sink: *mut c_void, objects: FfiSlice<ExternalObject>) -> bool;
 
 /// Reads the bytes `[offset, min(offset + length, size))` of the object at `path` and pushes them
 /// to `sink` with `push`, in order, in any number of calls. A `length` of 0 reads only the
@@ -83,8 +86,13 @@ pub type ExternalReadFn = extern "C" fn(
 );
 
 /// Lists the objects under the directory `prefix` recursively and pushes them to `sink` with
-/// `push`, in any order, in any number of calls. When `start_after` is not empty, the objects up to
-/// and including it may be omitted.
+/// `push`, in any number of calls. When `start_after` is not empty, the objects up to and including
+/// it may be omitted.
+///
+/// The objects are passed to the kernel as they are pushed, so they must come in the lexicographic
+/// order of their keys, as the listings of S3, Azure and GCS do, unless the table is at a `file`
+/// URL, whose listing the kernel sorts. The kernel stops reading a listing once it has the objects
+/// it needs, and then `push` returns false.
 ///
 /// Writes `true` into `out` on success.
 pub type ExternalListFn = extern "C" fn(
@@ -135,10 +143,35 @@ impl ExternalObjectStore {
         let storage = self.storage.clone();
         let prefix = prefix.cloned();
         let offset = offset.cloned();
-        futures::stream::once(run_blocking(move || storage.list(prefix, offset)))
-            .map_ok(|objects| futures::stream::iter(objects.into_iter().map(Ok)))
-            .try_flatten()
-            .boxed()
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let mut objects = Vec::new();
+            let result = storage.list(prefix, offset, &mut |batch| {
+                objects.extend(batch);
+                true
+            });
+            let objects = result.map(|()| futures::stream::iter(objects.into_iter().map(Ok)));
+            return futures::stream::once(futures::future::ready(objects))
+                .try_flatten()
+                .boxed();
+        };
+
+        // The listing runs on a blocking thread and hands its batches over one by one, so that
+        // dropping the stream stops the listing of the engine at its next push.
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        runtime.spawn_blocking(move || {
+            let result = storage.list(prefix, offset, &mut |batch| {
+                sender.blocking_send(Ok(batch)).is_ok()
+            });
+            if let Err(error) = result {
+                let _ = sender.blocking_send(Err(error));
+            }
+        });
+        futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|batch| (batch, receiver))
+        })
+        .map_ok(|objects: Vec<ObjectMeta>| futures::stream::iter(objects.into_iter().map(Ok)))
+        .try_flatten()
+        .boxed()
     }
 }
 
@@ -318,15 +351,22 @@ impl OwnedStorage {
         ))
     }
 
+    /// Lists the objects under `prefix` after `offset`, passing them to `on_batch` in the order of
+    /// the engine until it returns false.
     fn list(
         &self,
         prefix: Option<Path>,
         offset: Option<Path>,
-    ) -> ObjectStoreResult<Vec<ObjectMeta>> {
+        on_batch: &mut dyn FnMut(Vec<ObjectMeta>) -> bool,
+    ) -> ObjectStoreResult<()> {
         let prefix_key = prefix.as_ref().map(Path::as_ref).unwrap_or_default();
         let start_after = offset.as_ref().map(Path::as_ref).unwrap_or_default();
 
-        let mut sink = ObjectsSink::default();
+        let mut sink = ObjectsSink {
+            offset: offset.clone(),
+            on_batch,
+            error: None,
+        };
         let mut out = EngineExecResult::Uninit;
         (self.0.list)(
             self.0.context,
@@ -340,13 +380,7 @@ impl OwnedStorage {
         if let Some(error) = sink.error {
             return Err(generic_error(error));
         }
-
-        let mut objects = sink.objects;
-        if let Some(offset) = &offset {
-            objects.retain(|object| &object.location > offset);
-        }
-        objects.sort_by(|a, b| a.location.cmp(&b.location));
-        Ok(objects)
+        Ok(())
     }
 }
 
@@ -356,9 +390,9 @@ struct BytesSink {
     error: Option<KernelError>,
 }
 
-#[derive(Default)]
-struct ObjectsSink {
-    objects: Vec<ObjectMeta>,
+struct ObjectsSink<'a> {
+    offset: Option<Path>,
+    on_batch: &'a mut dyn FnMut(Vec<ObjectMeta>) -> bool,
     error: Option<KernelError>,
 }
 
@@ -376,12 +410,12 @@ extern "C" fn push_bytes(sink: *mut c_void, data: KernelBytesSlice) {
     }
 }
 
-extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>) {
+extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>) -> bool {
     // SAFETY: `sink` is the `ObjectsSink` that `OwnedStorage::list` passes to the callback, which
     // pushes from the calling thread during the call.
-    let sink = unsafe { &mut *(sink as *mut ObjectsSink) };
+    let sink = unsafe { &mut *(sink as *mut ObjectsSink<'_>) };
     if sink.error.is_some() {
-        return;
+        return false;
     }
     // SAFETY: the engine passes a valid slice, borrowed for this call.
     let result = unsafe { objects.try_as_slice() }.and_then(|objects| {
@@ -391,8 +425,16 @@ extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>)
             .collect::<Result<Vec<_>, _>>()
     });
     match result {
-        Ok(objects) => sink.objects.extend(objects),
-        Err(error) => sink.error = Some(error),
+        Ok(mut objects) => {
+            if let Some(offset) = &sink.offset {
+                objects.retain(|object| &object.location > offset);
+            }
+            objects.is_empty() || (sink.on_batch)(objects)
+        }
+        Err(error) => {
+            sink.error = Some(error);
+            false
+        }
     }
 }
 
@@ -468,6 +510,7 @@ fn not_supported(operation: &str) -> ObjectStoreError {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
 
     use delta_kernel::object_store::ObjectStoreExt as _;
     use delta_kernel::snapshot::Snapshot;
@@ -486,6 +529,8 @@ mod tests {
         root: PathBuf,
         freed: Arc<AtomicUsize>,
         reads: AtomicUsize,
+        /// Receives the number of pages pushed by each listing when it returns.
+        listed_pages: Mutex<Option<mpsc::Sender<usize>>>,
     }
 
     fn directory(context: *mut c_void) -> &'static Directory {
@@ -573,6 +618,7 @@ mod tests {
         let mut files = Vec::new();
         list_directory(root, &root.join(prefix), &mut files);
         files.retain(|(key, _)| key.as_str() > start_after);
+        files.sort();
         let objects: Vec<_> = files
             .iter()
             .map(|(key, size)| ExternalObject {
@@ -583,8 +629,15 @@ mod tests {
                 },
             })
             .collect();
+        let mut pages = 0;
         for page in objects.chunks(2) {
-            push(sink, unsafe { FfiSlice::new_unsafe(page) });
+            pages += 1;
+            if !push(sink, unsafe { FfiSlice::new_unsafe(page) }) {
+                break;
+            }
+        }
+        if let Some(sender) = directory(context).listed_pages.lock().unwrap().as_ref() {
+            sender.send(pages).unwrap();
         }
         unsafe { *out = EngineExecResult::Success(true) };
     }
@@ -600,6 +653,7 @@ mod tests {
                 root,
                 freed,
                 reads: AtomicUsize::new(0),
+                listed_pages: Mutex::new(None),
             })) as *mut c_void,
             read,
             list,
@@ -705,6 +759,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_the_listing_stops_the_engine() {
+        let (dir, store, _freed) = test_store();
+        std::fs::create_dir_all(dir.path().join("many")).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.path().join(format!("many/{i:02}")), "x").unwrap();
+        }
+        let (sender, receiver) = mpsc::channel();
+        *directory(store.storage.0.context)
+            .listed_pages
+            .lock()
+            .unwrap() = Some(sender);
+
+        let prefix = Path::from("many");
+        let mut stream = store.list(Some(&prefix));
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.location.as_ref(), "many/00");
+        drop(stream);
+
+        let pages = tokio::task::spawn_blocking(move || receiver.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(pages < 10, "the engine pushed {pages} of 10 pages");
+    }
+
+    #[tokio::test]
     async fn keys_are_paths_as_they_are() {
         // The URL of the object `table/dv%41.bin` has `%2541`, which the kernel decodes once.
         let (dir, store, _freed) = test_store();
@@ -763,6 +842,39 @@ mod tests {
         assert_eq!(freed.load(Ordering::SeqCst), 0);
         drop(store);
         assert_eq!(freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn snapshot_stops_listing_after_the_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("table/_delta_log");
+        std::fs::create_dir_all(log.join("_sidecars")).unwrap();
+        for version in 0..2 {
+            let name = format!("{version:020}.json");
+            std::fs::copy(
+                PathBuf::from("../kernel/tests/data/table-with-dv-small/_delta_log").join(&name),
+                log.join(&name),
+            )
+            .unwrap();
+        }
+        for i in 0..40 {
+            std::fs::write(log.join(format!("_sidecars/{i:02}.parquet")), "x").unwrap();
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let storage = storage(dir.path().to_path_buf(), Arc::new(AtomicUsize::new(0)));
+        // SAFETY: the context is the `Directory` that `storage` has just created.
+        let context = unsafe { &*(storage.context as *const Directory) };
+        *context.listed_pages.lock().unwrap() = Some(sender);
+        let store: Arc<dyn ObjectStore> = Arc::new(ExternalObjectStore::new(storage));
+        let engine = DefaultEngineBuilder::new(store).build();
+        let snapshot = Snapshot::builder_for("s3://bucket/table/")
+            .build(&engine)
+            .unwrap();
+        assert_eq!(snapshot.version(), 1);
+
+        let pages = receiver.recv().unwrap();
+        assert!(pages < 21, "the engine pushed {pages} of 21 pages");
     }
 
     #[test]
