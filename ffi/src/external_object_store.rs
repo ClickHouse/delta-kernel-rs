@@ -70,6 +70,8 @@ pub struct ExternalObjects {
 }
 
 /// The result of an [`ExternalReadFn`]: the metadata of the whole object, or the failure.
+///
+/// cbindgen:prefix-with-name=true
 #[repr(C)]
 pub enum ExternalReadResult {
     Success(ExternalObjectMeta),
@@ -78,6 +80,8 @@ pub enum ExternalReadResult {
 }
 
 /// The result of an [`ExternalListFn`]: `true` on success, or the failure.
+///
+/// cbindgen:prefix-with-name=true
 #[repr(C)]
 pub enum ExternalListResult {
     Success(bool),
