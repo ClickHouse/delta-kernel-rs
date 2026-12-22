@@ -56,6 +56,39 @@ pub struct ExternalObject {
     pub meta: ExternalObjectMeta,
 }
 
+/// Listed objects: `len` objects from `ptr`, which can be any pointer when `len` is zero.
+///
+/// The types in the signatures of the callbacks are not generic: rustc encodes a generic `repr(C)`
+/// type in the CFI type id of a function without its arguments, while the C++ header declares a
+/// template, so a call through a callback with a generic type fails the CFI check.
+#[repr(C)]
+pub struct ExternalObjects {
+    /// The first object.
+    pub ptr: *const ExternalObject,
+    /// The number of objects.
+    pub len: usize,
+}
+
+/// The result of an [`ExternalReadFn`]: the metadata of the whole object, or the failure.
+///
+/// cbindgen:prefix-with-name=true
+#[repr(C)]
+pub enum ExternalReadResult {
+    Success(ExternalObjectMeta),
+    Failure(EngineExecError),
+    Uninit,
+}
+
+/// The result of an [`ExternalListFn`]: `true` on success, or the failure.
+///
+/// cbindgen:prefix-with-name=true
+#[repr(C)]
+pub enum ExternalListResult {
+    Success(bool),
+    Failure(EngineExecError),
+    Uninit,
+}
+
 /// Appends `data` to `sink`. The bytes are borrowed for the call, which copies them.
 pub type ExternalPushBytesFn = extern "C" fn(sink: *mut c_void, data: KernelBytesSlice);
 
@@ -64,8 +97,7 @@ pub type ExternalPushBytesFn = extern "C" fn(sink: *mut c_void, data: KernelByte
 ///
 /// Returns false when the kernel needs no more objects: the engine should then stop listing and
 /// report success.
-pub type ExternalPushObjectsFn =
-    extern "C" fn(sink: *mut c_void, objects: FfiSlice<ExternalObject>) -> bool;
+pub type ExternalPushObjectsFn = extern "C" fn(sink: *mut c_void, objects: ExternalObjects) -> bool;
 
 /// Reads the bytes `[offset, min(offset + length, size))` of the object at `path` and pushes them
 /// to `sink` with `push`, in order, in any number of calls. A `length` of 0 reads only the
@@ -82,7 +114,7 @@ pub type ExternalReadFn = extern "C" fn(
     from_end: bool,
     sink: *mut c_void,
     push: ExternalPushBytesFn,
-    out: *mut EngineExecResult<ExternalObjectMeta>,
+    out: *mut ExternalReadResult,
 );
 
 /// Lists the objects under the directory `prefix` recursively and pushes them to `sink` with
@@ -101,7 +133,7 @@ pub type ExternalListFn = extern "C" fn(
     start_after: KernelStringSlice,
     sink: *mut c_void,
     push: ExternalPushObjectsFn,
-    out: *mut EngineExecResult<bool>,
+    out: *mut ExternalListResult,
 );
 
 /// The callbacks through which the kernel reads objects, and the context of the engine they take.
@@ -269,7 +301,7 @@ impl OwnedStorage {
         from_end: bool,
     ) -> ObjectStoreResult<(Vec<u8>, ExternalObjectMeta)> {
         let mut sink = BytesSink::default();
-        let mut out = EngineExecResult::Uninit;
+        let mut out = ExternalReadResult::Uninit;
         (self.0.read)(
             self.0.context,
             kernel_string_slice!(key),
@@ -280,7 +312,7 @@ impl OwnedStorage {
             push_bytes,
             &mut out,
         );
-        let meta = exec_result(out, key, "read")?;
+        let meta = exec_result(out.into(), key, "read")?;
         if let Some(error) = sink.error {
             return Err(generic_error(error));
         }
@@ -367,7 +399,7 @@ impl OwnedStorage {
             on_batch,
             error: None,
         };
-        let mut out = EngineExecResult::Uninit;
+        let mut out = ExternalListResult::Uninit;
         (self.0.list)(
             self.0.context,
             kernel_string_slice!(prefix_key),
@@ -376,7 +408,7 @@ impl OwnedStorage {
             push_objects,
             &mut out,
         );
-        exec_result(out, &prefix_key, "list")?;
+        exec_result(out.into(), &prefix_key, "list")?;
         if let Some(error) = sink.error {
             return Err(generic_error(error));
         }
@@ -410,7 +442,7 @@ extern "C" fn push_bytes(sink: *mut c_void, data: KernelBytesSlice) {
     }
 }
 
-extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>) -> bool {
+extern "C" fn push_objects(sink: *mut c_void, objects: ExternalObjects) -> bool {
     // SAFETY: `sink` is the `ObjectsSink` that `OwnedStorage::list` passes to the callback, which
     // pushes from the calling thread during the call.
     let sink = unsafe { &mut *(sink as *mut ObjectsSink<'_>) };
@@ -418,6 +450,10 @@ extern "C" fn push_objects(sink: *mut c_void, objects: FfiSlice<ExternalObject>)
         return false;
     }
     // SAFETY: the engine passes a valid slice, borrowed for this call.
+    let objects = FfiSlice {
+        ptr: objects.ptr,
+        len: objects.len,
+    };
     let result = unsafe { objects.try_as_slice() }.and_then(|objects| {
         objects
             .iter()
@@ -457,6 +493,26 @@ fn object_meta(object: &ExternalObject) -> Result<ObjectMeta, KernelError> {
         e_tag: None,
         version: None,
     })
+}
+
+impl From<ExternalReadResult> for EngineExecResult<ExternalObjectMeta> {
+    fn from(result: ExternalReadResult) -> Self {
+        match result {
+            ExternalReadResult::Success(meta) => EngineExecResult::Success(meta),
+            ExternalReadResult::Failure(error) => EngineExecResult::Failure(error),
+            ExternalReadResult::Uninit => EngineExecResult::Uninit,
+        }
+    }
+}
+
+impl From<ExternalListResult> for EngineExecResult<bool> {
+    fn from(result: ExternalListResult) -> Self {
+        match result {
+            ExternalListResult::Success(done) => EngineExecResult::Success(done),
+            ExternalListResult::Failure(error) => EngineExecResult::Failure(error),
+            ExternalListResult::Uninit => EngineExecResult::Uninit,
+        }
+    }
 }
 
 fn exec_result<T>(out: EngineExecResult<T>, key: &str, operation: &str) -> ObjectStoreResult<T> {
@@ -537,8 +593,8 @@ mod tests {
         unsafe { &*(context as *const Directory) }
     }
 
-    fn failure<T>(etype: FFIKernelError, message: &str) -> EngineExecResult<T> {
-        EngineExecResult::Failure(EngineExecError {
+    fn failure(etype: FFIKernelError, message: &str) -> ExternalReadResult {
+        ExternalReadResult::Failure(EngineExecError {
             etype,
             message: Handle::from(Box::new(message.to_string())),
         })
@@ -552,7 +608,7 @@ mod tests {
         from_end: bool,
         sink: *mut c_void,
         push: ExternalPushBytesFn,
-        out: *mut EngineExecResult<ExternalObjectMeta>,
+        out: *mut ExternalReadResult,
     ) {
         let path: &str = unsafe { TryFromStringSlice::try_from_slice(&path) }.unwrap();
         let file = directory(context).root.join(path);
@@ -570,7 +626,7 @@ mod tests {
                 for part in chunk.chunks(3) {
                     push(sink, kernel_bytes_slice!(part));
                 }
-                EngineExecResult::Success(ExternalObjectMeta {
+                ExternalReadResult::Success(ExternalObjectMeta {
                     size: data.len() as u64,
                     last_modified_ms: 1_000,
                 })
@@ -609,7 +665,7 @@ mod tests {
         start_after: KernelStringSlice,
         sink: *mut c_void,
         push: ExternalPushObjectsFn,
-        out: *mut EngineExecResult<bool>,
+        out: *mut ExternalListResult,
     ) {
         let prefix: &str = unsafe { TryFromStringSlice::try_from_slice(&prefix) }.unwrap();
         let start_after: &str =
@@ -632,14 +688,18 @@ mod tests {
         let mut pages = 0;
         for page in objects.chunks(2) {
             pages += 1;
-            if !push(sink, unsafe { FfiSlice::new_unsafe(page) }) {
+            let page = ExternalObjects {
+                ptr: page.as_ptr(),
+                len: page.len(),
+            };
+            if !push(sink, page) {
                 break;
             }
         }
         if let Some(sender) = directory(context).listed_pages.lock().unwrap().as_ref() {
             sender.send(pages).unwrap();
         }
-        unsafe { *out = EngineExecResult::Success(true) };
+        unsafe { *out = ExternalListResult::Success(true) };
     }
 
     extern "C" fn free_context(context: *mut c_void) {
