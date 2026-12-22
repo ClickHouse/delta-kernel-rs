@@ -18,6 +18,11 @@ release = false
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1.10", optional = true }
+chrono = { version = "0.4.41", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1.47", optional = true, features = ["rt", "sync"] }
 tracing = "0.1"
 tracing-core = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = [ "json" ] }
@@ -57,7 +62,14 @@ arrow-57 = ["delta_kernel/arrow-57"]
 # This is an 'internal' feature flag which has all the shared bits from default-engine-native-tls and
 # default-engine-rustls. There is a check in kernel/lib.rs to ensure you have enabled one of
 # default-engine-native-tls or default-engine-rustls, so default-engine-base will not work by itself
-default-engine-base = ["delta_kernel/default-engine-base"]
+default-engine-base = [
+  "delta_kernel/default-engine-base",
+  "dep:async-trait",
+  "dep:bytes",
+  "dep:chrono",
+  "dep:futures",
+  "dep:tokio",
+]
 
 tracing = [ "tracing-core", "tracing-subscriber" ]
 internal-api = []

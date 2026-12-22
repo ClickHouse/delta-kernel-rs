@@ -45,6 +45,8 @@ pub mod engine_data;
 pub mod engine_funcs;
 pub mod error;
 #[cfg(feature = "default-engine-base")]
+pub mod external_object_store;
+#[cfg(feature = "default-engine-base")]
 pub mod table_changes;
 use error::{AllocateError, AllocateErrorFn, ExternResult, IntoExternResult};
 #[cfg(feature = "delta-kernel-unity-catalog")]
@@ -141,6 +143,105 @@ impl KernelStringSlice {
             ptr: source.as_ptr().cast(),
             len: source.len(),
         }
+    }
+}
+
+/// A borrowed slice passed across the FFI boundary.
+///
+/// The array and all borrowed storage reachable from its elements are valid only for the receiving
+/// call or callback. For a non-empty slice, `ptr` must address `len` aligned, initialized values.
+/// A zero-length slice is empty whether `ptr` is null or not.
+#[repr(C)]
+pub struct FfiSlice<T> {
+    /// Pointer to the first element, or any pointer value when `len` is zero.
+    pub ptr: *const T,
+    /// Number of elements in the slice.
+    pub len: usize,
+}
+
+impl<T> FfiSlice<T> {
+    /// Creates a borrowed FFI slice from a source slice.
+    ///
+    /// # Safety
+    ///
+    /// Caller must guarantee that `source` remains valid for every use of the returned slice.
+    #[cfg(test)]
+    pub(crate) unsafe fn new_unsafe(source: &[T]) -> Self {
+        Self {
+            ptr: source.as_ptr(),
+            len: source.len(),
+        }
+    }
+
+    /// Borrows the pointed-to values as a Rust slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `len` is nonzero and `ptr` is null.
+    ///
+    /// # Safety
+    ///
+    /// For nonzero `len`, `ptr` must be aligned and address `len` initialized values that remain
+    /// valid for the lifetime of the returned slice.
+    pub(crate) unsafe fn try_as_slice(&self) -> DeltaResult<&[T]> {
+        if self.len == 0 {
+            return Ok(&[]);
+        }
+        if self.ptr.is_null() {
+            return Err(Error::generic(format!(
+                "slice pointer is null with length {}",
+                self.len
+            )));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+/// A non-owned slice of raw bytes, intended for arg-passing between kernel and engine.
+///
+/// Like [`KernelStringSlice`], the pointed-to data must outlive the slice itself, and the slice
+/// must not be retained beyond the foreign function call it was passed into.
+#[repr(C)]
+pub struct KernelBytesSlice {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl KernelBytesSlice {
+    /// Creates a new bytes slice from a source byte slice.
+    ///
+    /// # Safety
+    ///
+    /// Caller must guarantee that the source will outlive the created KernelBytesSlice.
+    #[cfg(test)]
+    pub(crate) unsafe fn new_unsafe(source: &[u8]) -> Self {
+        Self {
+            ptr: source.as_ptr(),
+            len: source.len(),
+        }
+    }
+
+    /// Returns the borrowed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `ptr` is null and `len` is not zero.
+    ///
+    /// # Safety
+    ///
+    /// For nonzero `len`, `ptr` must address `len` initialized bytes that remain valid for the
+    /// lifetime of the returned slice.
+    pub(crate) unsafe fn try_as_slice(&self) -> DeltaResult<&[u8]> {
+        if self.len == 0 {
+            return Ok(&[]);
+        }
+        if self.ptr.is_null() {
+            return Err(Error::generic(format!(
+                "byte pointer is null with length {}",
+                self.len
+            )));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
     }
 }
 
@@ -482,6 +583,9 @@ pub struct EngineBuilder {
     /// Configuration for multithreaded executor. If Some, use a multi-threaded executor
     /// If None, use the default single-threaded background executor.
     multithreaded_executor_config: Option<MultithreadedExecutorConfig>,
+    /// The object store that reads through callbacks of the engine. If None, the object store is
+    /// created from `url` and `options`.
+    external_object_store: Option<external_object_store::ExternalObjectStore>,
 }
 
 #[cfg(feature = "default-engine-base")]
@@ -525,6 +629,7 @@ fn get_engine_builder_impl(
         allocate_fn,
         options: HashMap::default(),
         multithreaded_executor_config: None,
+        external_object_store: None,
     });
     Ok(Box::into_raw(builder))
 }
@@ -583,6 +688,52 @@ pub unsafe extern "C" fn set_builder_with_multithreaded_executor(
     });
 }
 
+/// Select an object store that reads through callbacks of the engine. See
+/// [`external_object_store`] for the contract of the callbacks. The engine built from the builder
+/// supports only reading the table.
+///
+/// The builder takes the ownership of `storage.context` unconditionally, and frees it with
+/// `storage.free_context` when the builder or the engine built from it is dropped.
+///
+/// # Errors
+///
+/// Returns an error if `storage` is null.
+///
+/// # Safety
+///
+/// Caller must pass a valid EngineBuilder pointer and a `storage` that is null or whose callbacks
+/// are valid for the lifetime of the engine. The builder is consumed unconditionally and must not
+/// be used or freed after this call: on success, use the returned pointer instead; on error, the
+/// builder is freed.
+#[cfg(feature = "default-engine-base")]
+#[no_mangle]
+pub unsafe extern "C" fn builder_with_external_object_store(
+    builder: *mut EngineBuilder,
+    storage: *const external_object_store::ExternalObjectStorage,
+) -> ExternResult<*mut EngineBuilder> {
+    let mut builder = unsafe { Box::from_raw(builder) };
+    let allocate_fn = builder.allocate_fn;
+    // SAFETY: caller guarantees a valid `storage` for the duration of the call when non-null.
+    let storage = unsafe { storage.as_ref() }.map(|storage| {
+        external_object_store::ExternalObjectStore::new(
+            external_object_store::ExternalObjectStorage {
+                context: storage.context,
+                read: storage.read,
+                list: storage.list,
+                free_context: storage.free_context,
+            },
+        )
+    });
+    let result = match storage {
+        Some(storage) => {
+            builder.external_object_store = Some(storage);
+            Ok(Box::into_raw(builder))
+        }
+        None => Err(Error::generic("null ExternalObjectStorage pointer")),
+    };
+    unsafe { result.into_extern_result(&allocate_fn) }
+}
+
 /// Consume the builder and return a `default` engine. After calling, the passed pointer is _no
 /// longer valid_. Note that this _consumes_ and frees the builder, so there is no need to
 /// drop/free it afterwards.
@@ -604,6 +755,7 @@ pub unsafe extern "C" fn builder_build(
                 builder_box.url,
                 builder_box.options,
                 builder_box.multithreaded_executor_config,
+                builder_box.external_object_store,
                 builder_box.allocate_fn,
             )
         })
@@ -662,7 +814,7 @@ fn get_default_default_engine_impl(
     url: DeltaResult<Url>,
     allocate_error: AllocateErrorFn,
 ) -> DeltaResult<Handle<SharedExternEngine>> {
-    get_default_engine_impl(url?, Default::default(), None, allocate_error)
+    get_default_engine_impl(url?, Default::default(), None, None, allocate_error)
 }
 
 /// Safety
@@ -689,12 +841,17 @@ fn get_default_engine_impl(
     url: Url,
     options: HashMap<String, String>,
     executor_config: Option<MultithreadedExecutorConfig>,
+    external_object_store: Option<external_object_store::ExternalObjectStore>,
     allocate_error: AllocateErrorFn,
 ) -> DeltaResult<Handle<SharedExternEngine>> {
     use delta_kernel::engine::default::storage::store_from_url_opts;
     use delta_kernel::engine::default::DefaultEngineBuilder;
+    use delta_kernel::object_store::ObjectStore;
 
-    let store = store_from_url_opts(&url, options)?;
+    let store: Arc<dyn ObjectStore> = match external_object_store {
+        Some(store) => Arc::new(store),
+        None => store_from_url_opts(&url, options)?,
+    };
 
     let engine: Arc<dyn Engine> = if let Some(config) = executor_config {
         let executor = TokioMultiThreadExecutor::new_owned_runtime(

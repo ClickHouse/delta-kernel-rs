@@ -1,6 +1,7 @@
 use delta_kernel::{DeltaResult, Error};
 
-use crate::{kernel_string_slice, ExternEngine, KernelStringSlice};
+use crate::handle::Handle;
+use crate::{kernel_string_slice, ExclusiveRustString, ExternEngine, KernelStringSlice};
 
 // We explicitly assign integer values to the error codes here because C and Rust are inconsistent
 // about values for "typedefed" features. Rust reserves the numbers for them regardless, so
@@ -164,6 +165,43 @@ impl<T> ExternResult<T> {
     }
     pub fn is_err(&self) -> bool {
         !self.is_ok()
+    }
+}
+
+/// An error that the engine returns to kernel from a callback.
+///
+/// The message is an [`ExclusiveRustString`](crate::ExclusiveRustString) handle that the engine
+/// creates with [`allocate_kernel_string`](crate::allocate_kernel_string). Kernel takes its
+/// ownership and frees it.
+#[repr(C)]
+pub struct EngineExecError {
+    pub etype: KernelError,
+    pub message: Handle<ExclusiveRustString>,
+}
+
+/// The result of a callback of the engine, which the engine writes into an out pointer that kernel
+/// initializes to `Uninit`, so that `Uninit` means that the engine returned without writing it.
+///
+/// The variants are not named `Ok`/`Err` because cbindgen fails on generic types that share the
+/// names of their variants with [`ExternResult`].
+#[repr(C)]
+pub enum EngineExecResult<T> {
+    Success(T),
+    Failure(EngineExecError),
+    Uninit,
+}
+
+impl From<EngineExecError> for Error {
+    /// Consumes the message handle, freeing it.
+    fn from(err: EngineExecError) -> Self {
+        let EngineExecError { etype, message } = err;
+        // SAFETY: `message` is an `ExclusiveRustString` handle that the engine created with
+        // `allocate_kernel_string` and that is consumed exactly once, here.
+        let message = *unsafe { message.into_inner() };
+        match etype {
+            KernelError::FileNotFoundError => Error::FileNotFound(message),
+            _ => Error::Generic(message),
+        }
     }
 }
 

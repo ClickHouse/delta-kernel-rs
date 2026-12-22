@@ -1313,10 +1313,14 @@ dependencies = [
 name = "delta_kernel_ffi"
 version = "0.23.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "cbindgen",
+ "chrono",
  "delta-kernel-unity-catalog",
  "delta_kernel",
  "delta_kernel_ffi_macros",
+ "futures",
  "itertools 0.14.0",
  "libc",
  "paste",
